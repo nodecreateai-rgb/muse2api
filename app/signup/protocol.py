@@ -33,6 +33,7 @@ class MuseSession:
     waterfall_id: str = ""
     csrf_token: str = ""
     cookies: dict[str, str] = field(default_factory=dict)
+    cookies_exp: dict[str, int] = field(default_factory=dict)
     tos_content_version: str = "mock-tos-v1"
     frl_access_token: str = ""
     frl_account_id: str = ""
@@ -558,6 +559,24 @@ class MockMuseClient:
     ) -> dict[str, Any]:
         if otp_code != sess.last_otp and otp_code != "000000":
             raise MuseProtocolError(400, "invalid_otp", {"message": "OTP 不正确"})
+        if sess.flow == "login":
+            acct = self._acct(sess.email or "")
+            sess.frl_access_token = "frl_" + uuid.uuid4().hex
+            sess.frl_account_id = str(1000000000000000 + (hash(sess.email or "x") % 10**14))
+            sess.hatch_sess = "hatch_sess_" + uuid.uuid4().hex
+            sess.cookies["hatch_sess"] = sess.hatch_sess
+            sess.cookies_exp["hatch_sess"] = int(time.time()) + 30 * 86400
+            sess.already_activated = bool(acct.get("activated"))
+            return {
+                "ok": True,
+                "redirect_to": "/",
+                "auth_meta_session": {
+                    "frl_access_token": sess.frl_access_token,
+                    "frl_account_id": sess.frl_account_id,
+                },
+                "remember_device": remember_device,
+                "already_activated": sess.already_activated,
+            }
         sess.cookies["hatch_native_auth_temp"] = "temp_" + uuid.uuid4().hex[:8]
         return {
             "ok": True,
@@ -1048,10 +1067,18 @@ class HttpMuseClient:
                 continue
             break
         assert res is not None
-        for k, v in res.cookies().items():
+        updates, deleted, exp_updates = res.parse_cookies()
+        for k in deleted:
+            sess.cookies.pop(k, None)
+            sess.cookies_exp.pop(k, None)
+            if k == "hatch_sess":
+                sess.hatch_sess = ""
+        for k, v in updates.items():
             sess.cookies[k] = v
             if k == "hatch_sess":
                 sess.hatch_sess = v
+        for k, ts in exp_updates.items():
+            sess.cookies_exp[k] = ts
         try:
             data: Any = res.json()
         except Exception:
@@ -1115,12 +1142,16 @@ class HttpMuseClient:
     async def confirm_otp(
         self, sess: MuseSession, otp_code: str, *, remember_device: bool = True
     ) -> dict[str, Any]:
-        return await self._request(
+        data = await self._request(
             "POST",
             "/api/auth/native/confirm-otp",
             sess,
             {"otp_code": otp_code, "remember_device": remember_device},
         )
+        _apply_frl(sess, data)
+        if "hatch_sess" in sess.cookies:
+            sess.hatch_sess = sess.cookies["hatch_sess"]
+        return data
 
     async def register_completion(
         self,
@@ -1262,7 +1293,18 @@ class HttpMuseClient:
                     headers=headers,
                     data={"frl_access_token": sess.frl_access_token},
                 )
-                new_cookies = {c.name: c.value for c in client.cookies.jar}
+                new_cookies: dict[str, str] = {}
+                new_exp: dict[str, int] = {}
+                for c in client.cookies.jar:
+                    if c.name and c.value:
+                        new_cookies[c.name] = c.value
+                        if c.expires:
+                            try:
+                                exp_i = int(float(c.expires))
+                                if exp_i > 0:
+                                    new_exp[c.name] = exp_i
+                            except (TypeError, ValueError):
+                                pass
                 status_code = res.status_code
                 final_url = str(res.url)
                 text_head = (res.text or "")[:300]
@@ -1280,6 +1322,8 @@ class HttpMuseClient:
             sess.cookies[k] = v
             if k == "hatch_sess":
                 sess.hatch_sess = v
+        for k, ts in new_exp.items():
+            sess.cookies_exp[k] = ts
         blocked = "content isn't available" in text_head
         landed = "muse.ai" in final_url and "auth.meta.com" not in final_url
         body = {
@@ -1394,15 +1438,6 @@ class HttpMuseClient:
                     "By continuing, you agree to the Muse Terms and Meta's AI Terms."
                 ),
             },
-        )
-
-    async def lease_vm(self, sess: MuseSession, vm_type: str = "standard") -> dict[str, Any]:
-        """租用工作区 VM（status=none 的号靠这一步变 assigned）。"""
-        return await self._request(
-            "POST",
-            "/api/hatch/lease-vm",
-            sess,
-            {"vmType": vm_type},
         )
 
     async def vm_wake(self, sess: MuseSession) -> dict[str, Any]:

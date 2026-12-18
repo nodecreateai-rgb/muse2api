@@ -10,7 +10,7 @@ from starlette.middleware.sessions import SessionMiddleware
 from app import __version__
 from app.config import STATIC_DIR, get_settings
 from app.db import init_db
-from app.routers import accounts, admin_auth, cards, generate, health, overview, r2, records, refills, subs, v1
+from app.routers import accounts, admin_auth, cards, checkpoint, generate, health, overview, r2, records, refills, subs, v1
 from app.routers import settings as settings_router
 
 settings = get_settings()
@@ -53,6 +53,7 @@ app.include_router(subs.router, prefix="/api")
 app.include_router(cards.router, prefix="/api")
 app.include_router(overview.router, prefix="/api")
 app.include_router(refills.router, prefix="/api")
+app.include_router(checkpoint.router, prefix="/api")
 app.include_router(r2.router, prefix="/api")
 
 @app.on_event("startup")
@@ -111,12 +112,18 @@ async def http_exception_handler(request: Request, exc: HTTPException):
 def index_page(request: Request):
     if not request.session.get("admin_user"):
         return RedirectResponse(url="/login.html", status_code=302)
-    return FileResponse(STATIC_DIR / "index.html")
+    return FileResponse(
+        STATIC_DIR / "index.html",
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+    )
 
 
 @app.get("/login.html")
 def login_page():
-    return FileResponse(STATIC_DIR / "login.html")
+    return FileResponse(
+        STATIC_DIR / "login.html",
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+    )
 
 
 app.mount("/", StaticFiles(directory=str(STATIC_DIR), html=False), name="static")

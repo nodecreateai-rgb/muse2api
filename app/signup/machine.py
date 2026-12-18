@@ -59,6 +59,7 @@ def _sess_from_meta(meta: dict[str, Any]) -> MuseSession:
         waterfall_id=meta.get("waterfall_id") or "",
         csrf_token=meta.get("csrf_token") or "",
         cookies=dict(meta.get("cookies") or {}),
+        cookies_exp=dict(meta.get("cookies_exp") or {}),
         tos_content_version=meta.get("tos_content_version") or "mock-tos-v1",
         frl_access_token=meta.get("frl_access_token") or "",
         frl_account_id=meta.get("frl_account_id") or "",
@@ -85,6 +86,7 @@ def _meta_from_sess(sess: MuseSession) -> dict[str, Any]:
         "waterfall_id": sess.waterfall_id,
         "csrf_token": sess.csrf_token,
         "cookies": sess.cookies,
+        "cookies_exp": sess.cookies_exp,
         "tos_content_version": sess.tos_content_version,
         "frl_access_token": sess.frl_access_token,
         "frl_account_id": sess.frl_account_id,
@@ -410,6 +412,8 @@ async def _push_pool(item_id: str, email: str, cookie_header: str) -> str | None
     try:
         acc = pool_store.add_account(
             cookie_header=cookie_header,
+            cookies=meta.get("cookies") if isinstance(meta.get("cookies"), dict) else None,
+            cookies_exp=meta.get("cookies_exp") if isinstance(meta.get("cookies_exp"), dict) else None,
             label=label,
             email=email or "",
             name=display_name,
@@ -905,20 +909,26 @@ async def _auto_set_password(
         _log(item_id, "自动设密跳过：无邮箱", "warn")
         return False
     pwd = random_password()
+    rec_sess = MuseSession(
+        email=email,
+        fingerprint=dict(sess.fingerprint or {}),
+        proxy_url=sess.proxy_url,
+    )
     try:
-        await client.restart(sess, resume=False)
-        await client.recovery_start(sess, email)
+        rec_ts = time.time() - 10
+        await client.restart(rec_sess, resume=False)
+        await client.recovery_start(rec_sess, email)
         _log(item_id, "recovery-start OK，自动取恢复码…")
         code = await client.fetch_otp_from_mail(
-            email, secret, lengths=(6, 8, 4), since_ts=time.time() - 10
+            email, secret, lengths=(8, 6, 4), since_ts=rec_ts
         )
         _sync_mail_token(client, item_id)
         if not code:
             _log(item_id, "自动设密失败：未取到恢复码（检查邮箱物料/授权）", "warn")
             return False
-        await client.recovery_confirm_code(sess, code)
+        await client.recovery_confirm_code(rec_sess, code)
         await client.recovery_complete(
-            sess, pwd, logout_other_sessions=logout_other_sessions
+            rec_sess, pwd, logout_other_sessions=logout_other_sessions
         )
     except MuseProtocolError as exc:
         _log(item_id, f"自动设密失败: {_format_protocol_error(exc)[:300]}", "warn")

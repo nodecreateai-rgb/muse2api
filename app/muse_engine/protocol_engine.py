@@ -151,6 +151,7 @@ def _media_candidates(value: Any, output: list[dict]) -> None:
             or value.get("uri")
             or value.get("image_path")
             or value.get("video_path")
+            or value.get("audio_path")
         )
         normalized = _normalize_media_path(path) if isinstance(path, str) else None
         if normalized is None and isinstance(value.get("metadata"), dict):
@@ -185,12 +186,15 @@ _IMAGE_SUFFIXES = frozenset(
     {".png", ".webp", ".jpg", ".jpeg", ".gif", ".bmp", ".avif", ".tif", ".tiff"}
 )
 _VIDEO_SUFFIXES = frozenset({".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v"})
+_AUDIO_SUFFIXES = frozenset({".mp3", ".wav", ".ogg", ".opus", ".flac", ".m4a", ".aac", ".pcm"})
 
 
 def _resource_kind(resource: dict) -> str:
     mime = str(resource.get("mime") or resource.get("mime_type") or "").lower().split(";", 1)[0].strip()
     if mime.startswith("video/"):
         return "video"
+    if mime.startswith("audio/"):
+        return "audio"
     if mime.startswith("image/") and mime != "image/svg+xml":
         return "image"
     if mime and mime != "application/octet-stream":
@@ -202,11 +206,14 @@ def _resource_kind(resource: dict) -> str:
         or resource.get("uri")
         or resource.get("image_path")
         or resource.get("video_path")
+        or resource.get("audio_path")
         or ""
     )
     suffix = Path(path).suffix.lower()
     if suffix in _VIDEO_SUFFIXES:
         return "video"
+    if suffix in _AUDIO_SUFFIXES:
+        return "audio"
     if suffix in _IMAGE_SUFFIXES:
         return "image"
     return "other"
@@ -347,6 +354,8 @@ def _scoped_media_candidates(
         target_msg_id=str(payload.get("message_id") or "") or None,
         trusted_parent=_payload_device_id(payload) == node_id,
     ):
+        if msg.get("role") == "user":
+            continue
         _media_candidates(msg, output)
 
 
@@ -416,6 +425,7 @@ class ProtocolEngine:
         use_pool: bool = True,
         marker: str | None = None,
         timeline: list | None = None,
+        expected_filename: str | None = None,
     ):
         from app.muse_engine.protocol_pool import get_worker
 
@@ -464,6 +474,8 @@ class ProtocolEngine:
                     note("client_ready", reused=False)
                 items: list[dict[str, Any]] = []
                 references = list(reference_images or [])
+                uploaded_hashes: set[str] = set()
+                skipped_paths: set[str] = set()
                 if len(references) > MAX_REFERENCE_IMAGES:
                     raise MuseGenerationError(f"参考素材最多 {MAX_REFERENCE_IMAGES} 个")
                 capabilities = (subscription.get("payload") or {}).get("capabilities") or []
@@ -473,6 +485,7 @@ class ProtocolEngine:
                         data = base64.b64decode(encoded, validate=True)
                     except (binascii.Error, ValueError) as exc:
                         raise MuseGenerationError(f"参考素材 {index + 1} 编码无效") from exc
+                    uploaded_hashes.add(hashlib.sha256(data).hexdigest())
                     filename = f"reference-{index + 1}{mimetypes.guess_extension(mime) or '.bin'}"
                     if should_use_file_ref(len(data), mime, capabilities):
                         items.append(await client.upload_file_ref(data, mime, filename))
@@ -505,7 +518,8 @@ class ProtocolEngine:
                 note("stream_send_start", node_id=node_id, marker=marker)
                 sent = await client.request("POST", "/chat/stream", body, 60)
                 if sent.status != 200:
-                    raise MuseGenerationError(f"chat.stream HTTP {sent.status}")
+                    detail = sent.body.decode("utf-8", errors="replace").strip()[:200]
+                    raise MuseGenerationError(f"chat.stream HTTP {sent.status}" + (f": {detail}" if detail else ""))
                 try:
                     ack_payload = sent.json()
                 except Exception:
@@ -629,7 +643,10 @@ class ProtocolEngine:
                         if name == "delta.message_done":
                             status = payload.get("status")
                             if ours and status not in (None, "completed"):
-                                raise MuseGenerationError(f"Muse generation failed: {status}")
+                                txt_err = "".join(text_parts).strip()[:200]
+                                raise MuseGenerationError(
+                                    f"Muse generation failed: {status}" + (f" ({txt_err})" if txt_err else "")
+                                )
                             if ours or (expect is not None and (presentation_ready or candidates)):
                                 if status in (None, "completed") or not ours:
                                     done = payload
@@ -676,32 +693,93 @@ class ProtocolEngine:
                         }
                         return
                     if expect is not None:
+                        safe_expected = (
+                            Path(expected_filename).name.lower()
+                            if expected_filename
+                            else ""
+                        )
                         matching = [
                             c["resource"]
                             for c in candidates
                             if _resource_kind(c["resource"]) == expect
                         ]
                         if matching and (presentation_ready or done is not None):
-                            resource = matching[-1]
-                            log("检测到成品，通过 fs.read 取回")
-                            client._mark("generation_done")
-                            data = await client.download_bytes(resource)
-                            note("fs_read_done", bytes=len(data))
-                            yielded_output = True
-                            yield {
-                                "type": "result",
-                                "data": data,
-                                "resource": resource,
-                                "text": "".join(text_parts),
-                                "timings": dict(client.timings),
-                                "download_via": "protocol.noise.fs.read",
-                                "node_id": node_id,
-                                "marker": marker,
-                                "timeline": list(timeline or []),
-                            }
-                            return
+                            ordered = list(reversed(matching))
+                            if safe_expected:
+                                exact = [
+                                    r
+                                    for r in ordered
+                                    if Path(str(r.get("path") or r.get("uri") or "")).name.lower()
+                                    == safe_expected
+                                ]
+                                rest = [r for r in ordered if r not in exact]
+                                ordered = exact + rest
+                            chosen_resource = None
+                            chosen_data = None
+                            for resource in ordered:
+                                rpath = str(resource.get("path") or resource.get("uri") or "")
+                                if rpath and rpath in skipped_paths:
+                                    continue
+                                data = await client.download_bytes(resource)
+                                if uploaded_hashes and hashlib.sha256(data).hexdigest() in uploaded_hashes:
+                                    if rpath:
+                                        skipped_paths.add(rpath)
+                                    continue
+                                chosen_resource = resource
+                                chosen_data = data
+                                break
+                            if chosen_resource is not None and chosen_data is not None:
+                                log("检测到成品，通过 fs.read 取回")
+                                client._mark("generation_done")
+                                note("fs_read_done", bytes=len(chosen_data))
+                                yielded_output = True
+                                yield {
+                                    "type": "result",
+                                    "data": chosen_data,
+                                    "resource": chosen_resource,
+                                    "text": "".join(text_parts),
+                                    "timings": dict(client.timings),
+                                    "download_via": "protocol.noise.fs.read",
+                                    "node_id": node_id,
+                                    "marker": marker,
+                                    "timeline": list(timeline or []),
+                                }
+                                return
+                        if expect == "audio" and safe_expected and done is not None:
+                            raw_name = Path(expected_filename).name
+                            for direct_path in (
+                                f"workspace/your_files/{raw_name}",
+                                f"your_files/{raw_name}",
+                            ):
+                                if direct_path in skipped_paths:
+                                    continue
+                                try:
+                                    data = await client.download_bytes({"path": direct_path})
+                                except Exception:
+                                    continue
+                                if data:
+                                    mime_guess = "audio/wav" if safe_expected.endswith(".wav") else "audio/mpeg"
+                                    log("音频文件通过直读路径取回")
+                                    client._mark("generation_done")
+                                    note("fs_read_direct", path=direct_path, bytes=len(data))
+                                    yielded_output = True
+                                    yield {
+                                        "type": "result",
+                                        "data": data,
+                                        "resource": {"path": direct_path, "mime_type": mime_guess},
+                                        "text": "".join(text_parts),
+                                        "timings": dict(client.timings),
+                                        "download_via": "protocol.noise.fs.read.direct",
+                                        "node_id": node_id,
+                                        "marker": marker,
+                                        "timeline": list(timeline or []),
+                                    }
+                                    return
                         if done is not None and done_at is not None and time.monotonic() - done_at >= 12:
-                            raise MuseGenerationError(f"生成完成但未收到 {expect} 成品")
+                            snippet = "".join(text_parts).strip()[:200]
+                            raise MuseGenerationError(
+                                f"生成完成但未收到 {expect} 成品" + (f": {snippet}" if snippet else "")
+                            )
                 raise MuseGenerationError("纯协议生成超时，未收到完整结果")
             except asyncio.TimeoutError:
                 raise MuseGenerationError("纯协议上游请求超时") from None
@@ -874,8 +952,9 @@ class ProtocolEngine:
         parallel_ok: bool = False,
         marker: str | None = None,
         use_pool: bool = True,
+        expected_filename: str | None = None,
     ) -> dict:
-        if expect not in ("image", "video"):
+        if expect not in ("image", "video", "audio"):
             raise MuseGenerationError(f"Unsupported generation type: {expect}")
         references = list(reference_images or ([] if not reference_image else [reference_image]))
         timeline: list = []
@@ -895,6 +974,7 @@ class ProtocolEngine:
                     use_pool=use_pool and bool(account_id),
                     marker=marker,
                     timeline=timeline,
+                    expected_filename=expected_filename,
                 ):
                     if event.get("type") == "result":
                         result = event
@@ -937,10 +1017,11 @@ class ProtocolEngine:
                 mime = "image/png"
                 extension = ".png"
             else:
+                default_ext = ".mp3" if expect == "audio" else ".mp4"
                 extension = (
                     Path(remote).suffix.lower()
                     or mimetypes.guess_extension(mime)
-                    or ".mp4"
+                    or default_ext
                 )
                 if extension == ".jpeg":
                     extension = ".jpg"

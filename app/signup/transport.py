@@ -55,24 +55,16 @@ class HttpResult:
     def json(self) -> Any:
         return _json.loads(self.body.decode("utf-8", "replace"))
 
+    def parse_cookies(self) -> tuple[dict[str, str], set[str], dict[str, int]]:
+        """Parse Set-Cookie headers -> (updates, deleted_names, expires_unix)."""
+        from app.pool.store import parse_set_cookie_headers
+
+        return parse_set_cookie_headers(self.header_list("set-cookie"))
+
     def cookies(self) -> dict[str, str]:
         """Apply Set-Cookie in order (Max-Age=0 deletes)."""
-        jar: dict[str, str] = {}
-        for raw in self.header_list("set-cookie"):
-            first = raw.split(";", 1)[0]
-            if "=" not in first:
-                continue
-            name, value = first.split("=", 1)
-            name = name.strip()
-            if not name:
-                continue
-            low = raw.lower()
-            deleted = "max-age=0" in low.replace(" ", "") or "expires=thu, 01 jan 1970" in low
-            if deleted:
-                jar.pop(name, None)
-                continue
-            jar[name] = value.strip()
-        return jar
+        updates, _, _ = self.parse_cookies()
+        return updates
 
 
 def impersonate_target() -> str:

@@ -164,7 +164,9 @@ class Settings(BaseSettings):
         ),
     )
 
-    proxy_scheduled_keepalive: bool = False
+    proxy_scheduled_keepalive: bool = True
+    proxy_keepalive_interval_sec: int = 600
+    proxy_relogin_retry_cooldown_sec: int = 21600
     # ---- registration automation ----
     # curl_cffi client-hello (JA3/JA4) to match a real browser; "" / off = httpx
     signup_tls_impersonate: str = Field(

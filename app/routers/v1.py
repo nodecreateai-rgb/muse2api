@@ -9,13 +9,14 @@ import time
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 
 from app.auth_admin import get_session_user
 from app.auth_api import (
     extract_api_key,
     extract_bearer,
+    maybe_check_model,
     openai_http_error,
     require_bearer_key,
     source_for_request,
@@ -33,10 +34,10 @@ compat_root_router = APIRouter(tags=["v1-compat"])
 def _map_engine_error(exc: Exception):
     from app.muse_engine.engine import MuseAuthError, MuseGenerationError, MuseProxyError
     from app.muse_engine.prompts import PromptError
-    from app.muse_engine.service import EMPTY_POOL_MSG
+    from app.muse_engine.service import EMPTY_POOL_MSG, SpeechValidationError
 
     msg = str(exc)
-    if isinstance(exc, PromptError):
+    if isinstance(exc, (PromptError, SpeechValidationError)):
         raise openai_http_error(400, msg, code="invalid_request") from exc
     if isinstance(exc, MuseAuthError):
         raise openai_http_error(401, msg, code="muse_auth_error") from exc
@@ -67,36 +68,173 @@ def _task_id_of(resp: Any) -> str | None:
     return None
 
 
-def _collect_image_refs(body: dict[str, Any]) -> list[str]:
+_GENERIC_UPLOAD_MIMES = frozenset(
+    {
+        "application/octet-stream",
+        "binary/octet-stream",
+        "image/jpg",
+        "audio/mp3",
+        "audio/x-wav",
+        "audio/wave",
+        "audio/x-m4a",
+        "audio/m4a",
+        "audio/x-flac",
+        "audio/x-aac",
+        "video/x-m4v",
+    }
+)
+
+
+def _collect_media_refs(body: dict[str, Any], *, include_frames: bool = False) -> list[str]:
     from app.muse_engine.prompts import reference_list
 
+    images = body.get("images") if body.get("images") is not None else body.get("image_urls")
+    if include_frames and images is None:
+        frames = [
+            v
+            for v in (body.get("first_frame_image"), body.get("last_frame_image"))
+            if v is not None and v != ""
+        ]
+        if frames:
+            images = frames
+    videos = body.get("videos")
+    if videos is None and (body.get("video") is not None or body.get("video_url") is not None):
+        v = body.get("video") if body.get("video") is not None else body.get("video_url")
+        videos = v if isinstance(v, list) else [v]
+    audios = body.get("audios")
+    if audios is None and (body.get("audio") is not None or body.get("audio_url") is not None):
+        # Ignore boolean `audio` flag (used for enabling native sound on video generation).
+        a = body.get("audio") if body.get("audio") is not None else body.get("audio_url")
+        if not isinstance(a, bool):
+            audios = a if isinstance(a, list) else [a]
     extra = {
-        "videos": body.get("videos"),
-        "audios": body.get("audios"),
+        "videos": videos,
+        "audios": audios,
         "files": body.get("files"),
     }
     return reference_list(
-        body.get("images"),
-        [body.get("reference_image"), body.get("image")],
+        images,
+        [
+            body.get("input_reference"),
+            body.get("reference_image"),
+            body.get("image_url"),
+            body.get("image"),
+        ],
         "images",
         extra,
     )
+
+
+def _collect_image_refs(body: dict[str, Any]) -> list[str]:
+    return _collect_media_refs(body, include_frames=False)
 
 
 def _collect_video_refs(body: dict[str, Any]) -> list[str]:
-    from app.muse_engine.prompts import reference_list
+    return _collect_media_refs(body, include_frames=True)
 
-    extra = {
-        "videos": body.get("videos"),
-        "audios": body.get("audios"),
-        "files": body.get("files"),
-    }
-    return reference_list(
-        body.get("images"),
-        [body.get("reference_image"), body.get("image_url"), body.get("image")],
-        "images",
-        extra,
+
+async def _parse_media_request(
+    request: Request,
+    *,
+    default_model: str,
+    default_prompt: str = "",
+    include_frames: bool = False,
+) -> tuple[dict[str, Any], list[str]]:
+    from app.muse_engine.engine import (
+        MAX_REFERENCE_IMAGE_BYTES,
+        MAX_REFERENCE_IMAGES,
+        MAX_REFERENCE_TOTAL_BYTES,
+        REFERENCE_MIME_EXT,
     )
+
+    content_type = (request.headers.get("content-type") or "").lower()
+    if "multipart/form-data" not in content_type:
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise openai_http_error(400, "invalid json body", code="invalid_request")
+        out = dict(body)
+        if not str(out.get("prompt") or "").strip() and default_prompt:
+            out["prompt"] = default_prompt
+        out["model"] = str(out.get("model") or default_model)
+        return out, _collect_media_refs(out, include_frames=include_frames)
+
+    form = await request.form(max_files=MAX_REFERENCE_IMAGES, max_fields=40)
+    audio_flag: bool | None = None
+    _bool_words_true = {"1", "true", "yes", "on"}
+    _bool_words_false = {"0", "false", "no", "off"}
+    for raw_audio in (form.getlist("audio") if hasattr(form, "getlist") else [form.get("audio")]):
+        if isinstance(raw_audio, str) and raw_audio.strip():
+            low_a = raw_audio.strip().lower()
+            if low_a in _bool_words_true:
+                audio_flag = True
+            elif low_a in _bool_words_false:
+                audio_flag = False
+    out: dict[str, Any] = {
+        "prompt": str(form.get("prompt") or default_prompt or ""),
+        "model": str(form.get("model") or default_model),
+        "size": form.get("size"),
+        "aspect_ratio": form.get("aspect_ratio"),
+        "resolution": form.get("resolution"),
+        "quality": form.get("quality"),
+        "video_mode": form.get("video_mode"),
+        "audio": audio_flag,
+        "negative_prompt": form.get("negative_prompt"),
+        "response_format": str(form.get("response_format") or "url"),
+        "extra": form.get("extra"),
+        "async": str(form.get("async") or "").lower() in ("1", "true", "yes"),
+    }
+    if form.get("timeout") not in (None, ""):
+        try:
+            out["timeout"] = int(form.get("timeout"))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            pass
+    if form.get("duration") not in (None, ""):
+        try:
+            out["duration"] = int(form.get("duration"))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            pass
+
+    fields = [
+        (name, value)
+        for name in ("image", "image[]", "images", "input_reference", "mask", "video", "video[]", "videos", "audio", "audio[]", "audios", "file", "file[]", "files")
+        for value in (form.getlist(name) if hasattr(form, "getlist") else [form.get(name)])
+        if value is not None
+    ]
+    if len(fields) > MAX_REFERENCE_IMAGES:
+        raise openai_http_error(
+            400, f"参考素材最多 {MAX_REFERENCE_IMAGES} 个（当前 {len(fields)} 个）", code="invalid_request"
+        )
+    refs_raw: list[str] = []
+    total_bytes = 0
+    mib = 1024 * 1024
+    for index, (fname, val) in enumerate(fields):
+        if hasattr(val, "read"):
+            ref_mime = (getattr(val, "content_type", "") or "").split(";", 1)[0].strip().lower()
+            if ref_mime and ref_mime not in REFERENCE_MIME_EXT and ref_mime not in _GENERIC_UPLOAD_MIMES:
+                raise openai_http_error(
+                    400, f"{fname}[{index}] 文件类型不受支持（{ref_mime}）", code="invalid_request"
+                )
+            data = await val.read(MAX_REFERENCE_IMAGE_BYTES + 1)
+            if len(data) > MAX_REFERENCE_IMAGE_BYTES:
+                raise openai_http_error(
+                    400,
+                    f"{fname}[{index}] 超过 {MAX_REFERENCE_IMAGE_BYTES // mib} MiB 限制",
+                    code="invalid_request",
+                )
+            total_bytes += len(data)
+            if total_bytes > MAX_REFERENCE_TOTAL_BYTES:
+                raise openai_http_error(
+                    400,
+                    f"参考素材总大小超过 {MAX_REFERENCE_TOTAL_BYTES // mib} MiB 限制",
+                    code="invalid_request",
+                )
+            mime_use = ref_mime or "application/octet-stream"
+            refs_raw.append(f"data:{mime_use};base64,{base64.b64encode(data).decode('ascii')}")
+        elif isinstance(val, str) and val.strip():
+            if fname in ("audio", "audio[]", "audios") and val.strip().lower() in (_bool_words_true | _bool_words_false):
+                continue
+            refs_raw.append(val.strip())
+    return out, refs_raw
 
 
 def _compat_prompt_preview(body: Any) -> str | None:
@@ -214,11 +352,12 @@ async def _run_text_compat_endpoint(
 @router.get("/models")
 async def list_models(
     request: Request,
+    include_aliases: bool = Query(default=False),
     key: str = Depends(require_bearer_key),
 ):
     from app.muse_engine.service import local_models
 
-    return local_models()
+    return local_models(include_aliases=include_aliases)
 
 
 @compat_root_router.get("/models/{model_id:path}")
@@ -228,11 +367,11 @@ async def get_model(
     request: Request,
     key: str = Depends(require_bearer_key),
 ):
-    from app.muse_engine.service import local_models
+    from app.muse_engine.model_aliases import model_card
 
-    for row in local_models().get("data") or []:
-        if row.get("id") == model_id:
-            return row
+    card = model_card(model_id)
+    if card is not None:
+        return card
     raise openai_http_error(404, "model not found", code="model_not_found")
 
 
@@ -243,11 +382,16 @@ async def chat_completions(
 ):
     from app.muse_engine.service import chat_completions as local_chat
 
+    async def _run(body: dict[str, Any]):
+        payload = dict(body)
+        payload["_base_url"] = request_public_base(request)
+        return await local_chat(payload)
+
     return await _run_text_compat_endpoint(
         request,
         key,
         log_path="/v1/chat/completions",
-        runner=local_chat,
+        runner=_run,
     )
 
 
@@ -312,6 +456,7 @@ async def images_generations(
     request: Request,
     key: str = Depends(require_bearer_key),
 ):
+    from app.muse_engine.model_aliases import resolve_model
     from app.muse_engine.prompts import PromptError, build_image_prompt, reference_kinds
     from app.muse_engine.service import (
         image_response,
@@ -326,6 +471,8 @@ async def images_generations(
     prompt = str(body.get("prompt") or "").strip()
     if not prompt:
         raise openai_http_error(400, "prompt required", code="invalid_request")
+    req_model = str(body.get("model") or "muse-image")
+    resolved_model = resolve_model(req_model, default="muse-image")
     t0 = time.time()
     acc_label = ""
     _acc = None
@@ -337,6 +484,9 @@ async def images_generations(
             prompt,
             size=body.get("size"),
             aspect_ratio=body.get("aspect_ratio"),
+            resolution=body.get("resolution"),
+            quality=body.get("quality"),
+            negative_prompt=body.get("negative_prompt"),
             extra=body.get("extra"),
             kinds=kinds,
             ref_count=len(refs),
@@ -358,7 +508,7 @@ async def images_generations(
                 path="/v1/images/generations",
                 method="POST",
                 api_type="image",
-                model=body.get("model"),
+                model=resolved_model,
                 status=202,
                 latency_ms=int((time.time() - t0) * 1000),
                 source=source_for_request(request),
@@ -393,7 +543,7 @@ async def images_generations(
             path="/v1/images/generations",
             method="POST",
             api_type="image",
-            model=body.get("model"),
+            model=resolved_model,
             status=200,
             latency_ms=int((time.time() - t0) * 1000),
             source=source_for_request(request),
@@ -413,7 +563,7 @@ async def images_generations(
             path="/v1/images/generations",
             method="POST",
             api_type="image",
-            model=body.get("model"),
+            model=resolved_model,
             status=502,
             latency_ms=int((time.time() - t0) * 1000),
             source=source_for_request(request),
@@ -429,7 +579,7 @@ async def images_edits(
     request: Request,
     key: str = Depends(require_bearer_key),
 ):
-    from app.muse_engine.engine import MAX_REFERENCE_IMAGES
+    from app.muse_engine.model_aliases import resolve_model
     from app.muse_engine.prompts import PromptError, build_image_prompt, reference_kinds
     from app.muse_engine.service import (
         image_response,
@@ -439,58 +589,24 @@ async def images_edits(
     )
 
     t0 = time.time()
-    content_type = (request.headers.get("content-type") or "").lower()
     prompt = ""
     model = "muse-image"
-    size = None
-    aspect_ratio = None
-    response_format = "url"
-    timeout = None
-    extra = None
-    async_mode = False
-    refs_raw: list[str] = []
-
     try:
-        if "multipart/form-data" in content_type:
-            form = await request.form(max_files=MAX_REFERENCE_IMAGES, max_fields=40)
-            async_mode = str(form.get("async") or "").lower() in ("1", "true", "yes")
-            prompt = str(form.get("prompt") or "")
-            model = str(form.get("model") or "muse-image")
-            size = form.get("size")
-            aspect_ratio = form.get("aspect_ratio")
-            response_format = str(form.get("response_format") or "url")
-            extra = form.get("extra")
-            if form.get("timeout") not in (None, ""):
-                timeout = int(form.get("timeout"))  # type: ignore[arg-type]
-            # collect UploadFile / string refs
-            for key_name in ("image", "images", "mask"):
-                vals = form.getlist(key_name) if hasattr(form, "getlist") else [form.get(key_name)]
-                for v in vals:
-                    if v is None:
-                        continue
-                    if hasattr(v, "read"):
-                        data = await v.read()
-                        mime = getattr(v, "content_type", None) or "application/octet-stream"
-                        refs_raw.append(
-                            f"data:{mime};base64,{base64.b64encode(data).decode()}"
-                        )
-                    elif isinstance(v, str) and v.strip():
-                        refs_raw.append(v.strip())
-        else:
-            body = await request.json()
-            if not isinstance(body, dict):
-                raise openai_http_error(400, "invalid json body", code="invalid_request")
-            prompt = str(body.get("prompt") or "")
-            model = body.get("model") or "muse-image"
-            size = body.get("size")
-            aspect_ratio = body.get("aspect_ratio")
-            response_format = body.get("response_format") or "url"
-            timeout = body.get("timeout")
-            extra = body.get("extra")
-            async_mode = bool(body.get("async") or body.get("async_"))
-            refs_raw = _collect_image_refs(body)
+        parsed, refs_raw = await _parse_media_request(
+            request,
+            default_model="muse-image",
+            default_prompt="参考此图片并进行生图创作",
+            include_frames=False,
+        )
+        prompt = str(parsed.get("prompt") or "").strip()
+        model = resolve_model(parsed.get("model"), default="muse-image")
+        size = parsed.get("size")
+        aspect_ratio = parsed.get("aspect_ratio")
+        response_format = str(parsed.get("response_format") or "url")
+        timeout = parsed.get("timeout")
+        extra = parsed.get("extra")
+        async_mode = bool(parsed.get("async") or parsed.get("async_"))
 
-        prompt = prompt.strip()
         if not prompt:
             raise openai_http_error(400, "prompt required", code="invalid_request")
         if not refs_raw:
@@ -502,6 +618,9 @@ async def images_edits(
             prompt,
             size=size,
             aspect_ratio=aspect_ratio,
+            resolution=parsed.get("resolution"),
+            quality=parsed.get("quality"),
+            negative_prompt=parsed.get("negative_prompt"),
             extra=extra,
             kinds=kinds,
             ref_count=len(refs),
@@ -591,6 +710,7 @@ async def images_tasks_create(
     key: str = Depends(require_bearer_key),
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
+    from app.muse_engine.model_aliases import resolve_model
     from app.muse_engine.prompts import PromptError, build_image_prompt, reference_kinds
     from app.muse_engine.service import prepare_reference_images, queue_image_task
 
@@ -600,9 +720,8 @@ async def images_tasks_create(
     prompt = str(body.get("prompt") or "").strip()
     if not prompt:
         raise openai_http_error(400, "prompt required", code="invalid_request")
+    resolved_model = resolve_model(body.get("model"), default="muse-image")
     t0 = time.time()
-    acc_label = ""
-    _acc = None
     try:
         refs_raw = _collect_image_refs(body)
         refs = await asyncio.to_thread(prepare_reference_images, refs_raw)
@@ -611,6 +730,9 @@ async def images_tasks_create(
             prompt,
             size=body.get("size"),
             aspect_ratio=body.get("aspect_ratio"),
+            resolution=body.get("resolution"),
+            quality=body.get("quality"),
+            negative_prompt=body.get("negative_prompt"),
             extra=body.get("extra"),
             kinds=kinds,
             ref_count=len(refs),
@@ -629,7 +751,7 @@ async def images_tasks_create(
             path="/v1/images/tasks",
             method="POST",
             api_type="image",
-            model=body.get("model"),
+            model=resolved_model,
             status=202,
             upstream_task_id=_task_id_of(resp),
             latency_ms=int((time.time() - t0) * 1000),
@@ -645,7 +767,7 @@ async def images_tasks_create(
             path="/v1/images/tasks",
             method="POST",
             api_type="image",
-            model=body.get("model"),
+            model=resolved_model,
             status=502,
             latency_ms=int((time.time() - t0) * 1000),
             source=source_for_request(request),
@@ -676,27 +798,40 @@ async def videos_create(
     request: Request,
     key: str = Depends(require_bearer_key),
 ):
-    from app.muse_engine.prompts import PromptError, build_video_prompt, reference_kinds
+    from app.muse_engine.model_aliases import resolve_model
+    from app.muse_engine.prompts import PromptError, build_video_prompt, reference_kinds, videos_first
     from app.muse_engine.service import prepare_reference_images, queue_video_task
 
-    body = await request.json()
-    if not isinstance(body, dict):
-        raise openai_http_error(400, "invalid json body", code="invalid_request")
-    prompt = str(body.get("prompt") or "").strip()
-    if not prompt:
-        raise openai_http_error(400, "prompt required", code="invalid_request")
     t0 = time.time()
+    prompt = ""
+    model = "muse-video"
     try:
-        refs_raw = _collect_video_refs(body)
+        parsed, refs_raw = await _parse_media_request(
+            request,
+            default_model="muse-video",
+            include_frames=True,
+        )
+        prompt = str(parsed.get("prompt") or "").strip()
+        if not prompt:
+            raise openai_http_error(400, "prompt required", code="invalid_request")
+        model = resolve_model(parsed.get("model"), default="muse-video")
         refs = await asyncio.to_thread(prepare_reference_images, refs_raw)
         kinds = reference_kinds(refs)
+        video_mode = parsed.get("video_mode")
+        if str(video_mode or "").strip().lower() in ("edit", "restyle", "编辑") and refs:
+            refs, kinds = videos_first(refs, kinds)
+        raw_audio = parsed.get("audio")
+        audio_flag = raw_audio if isinstance(raw_audio, bool) else None
         api_prompt = build_video_prompt(
             prompt,
-            duration=body.get("duration"),
-            size=body.get("size"),
-            aspect_ratio=body.get("aspect_ratio"),
-            resolution=body.get("resolution"),
-            extra=body.get("extra"),
+            duration=parsed.get("duration"),
+            size=parsed.get("size"),
+            aspect_ratio=parsed.get("aspect_ratio"),
+            resolution=parsed.get("resolution"),
+            video_mode=video_mode,
+            audio=audio_flag,
+            negative_prompt=parsed.get("negative_prompt"),
+            extra=parsed.get("extra"),
             kinds=kinds,
             ref_count=len(refs),
         )
@@ -704,14 +839,14 @@ async def videos_create(
             prompt=prompt,
             api_prompt=api_prompt,
             reference_images=refs,
-            timeout=int(body["timeout"]) if body.get("timeout") else None,
+            timeout=int(parsed["timeout"]) if parsed.get("timeout") else None,
             base_url=request_public_base(request),
         )
         write_call_log(
             path="/v1/videos",
             method="POST",
             api_type="video",
-            model=body.get("model"),
+            model=model,
             status=200,
             latency_ms=int((time.time() - t0) * 1000),
             source=source_for_request(request),
@@ -723,19 +858,55 @@ async def videos_create(
     except PromptError as exc:
         raise openai_http_error(400, str(exc), code="invalid_request") from exc
     except Exception as exc:  # noqa: BLE001
+        if getattr(exc, "status_code", None):
+            raise
         write_call_log(
             path="/v1/videos",
             method="POST",
             api_type="video",
-            model=body.get("model"),
+            model=model,
             status=502,
             latency_ms=int((time.time() - t0) * 1000),
             source=source_for_request(request),
             key=key,
             error=str(exc),
-            prompt_preview=prompt[:160],
+            prompt_preview=(prompt or "")[:160],
         )
         _map_engine_error(exc)
+
+
+@router.get("/videos/{video_id}/content")
+@router.head("/videos/{video_id}/content")
+@router.get("/videos/generations/{video_id}/content")
+@router.head("/videos/generations/{video_id}/content")
+async def videos_content(
+    video_id: str,
+    request: Request,
+    key: str = Depends(require_bearer_key),
+):
+    from app.muse_engine import tasks as task_store
+    from app.muse_engine.service import media_path
+
+    task = task_store.get_task(video_id)
+    if not task:
+        raise openai_http_error(404, "task 不存在", code="not_found")
+    if task.get("kind") and task.get("kind") != "video":
+        raise openai_http_error(404, "该任务不是视频任务", code="not_found")
+    res = task.get("result") if isinstance(task.get("result"), dict) else {}
+    url = task.get("url") or res.get("url") or ""
+    raw_name = res.get("filename") or Path(str(url).split("?", 1)[0]).name
+    name = str(raw_name or "").strip()
+    if not name or not is_safe_media_name(name):
+        raise openai_http_error(404, "该任务还没有可用的视频文件", code="not_found")
+    path = Path(media_path(name))
+    if not path.is_file():
+        raise openai_http_error(404, "文件不存在", code="not_found")
+    return FileResponse(
+        path,
+        media_type="video/mp4",
+        filename=name,
+        headers={"Cache-Control": "private, no-store"},
+    )
 
 
 @router.get("/videos/{video_id}")
@@ -751,6 +922,299 @@ async def videos_get(
     if not out:
         raise openai_http_error(404, "task 不存在", code="not_found")
     return out
+
+
+def _allowed_voice_languages() -> list[str]:
+    from app.muse_engine.voices import normalize_voice_languages
+    from app.runtime_settings import load_overrides
+
+    cfg = load_overrides().get("voice_languages")
+    if isinstance(cfg, dict) and cfg.get("enabled"):
+        return normalize_voice_languages(cfg.get("languages") or [])
+    return []
+
+
+@router.get("/audio/voices")
+@router.get("/voices")
+async def audio_voices_list(
+    request: Request,
+    gender: str = "",
+    accent: str = "",
+    language: str = "",
+    tone: str = "",
+    q: str = "",
+    key: str = Depends(require_bearer_key),
+):
+    from urllib.parse import quote
+
+    from app.muse_engine.voice_speech import is_preview_cached
+    from app.muse_engine.voices import (
+        get_voice_language_code,
+        get_voice_language_group,
+        has_multiple_language_groups,
+        list_voices,
+    )
+
+    request.state.charge_key = False
+    allowed_langs = _allowed_voice_languages()
+    voices = list_voices(
+        gender=gender,
+        accent=accent,
+        language=language,
+        tone=tone,
+        q=q,
+        allowed_languages=allowed_langs,
+    )
+    base = request_public_base(request).rstrip("/")
+    enriched: list[dict[str, Any]] = []
+    for v in voices:
+        lang_code = get_voice_language_code(v)
+        lang_group = get_voice_language_group(v)
+        preview_url = f"{base}/v1/audio/voices/{v['id']}/preview"
+        if has_multiple_language_groups(v["id"]):
+            preview_url = f"{preview_url}?language={quote(lang_group)}"
+        enriched.append(
+            {
+                "id": v["id"],
+                "name": v["name"],
+                "gender": v["gender"],
+                "accent": v["accent"],
+                "tone": v["tone"],
+                "language": lang_code,
+                "tts_lang": lang_code,
+                "language_group": lang_group,
+                "description": v.get("description", ""),
+                "long_description": v.get("long_description", ""),
+                "cached": is_preview_cached(v["id"], lang_group),
+                "preview_url": preview_url,
+            }
+        )
+    return {"object": "list", "total": len(enriched), "data": enriched}
+
+
+@router.get("/audio/voices/{voice_id:path}/preview")
+@router.get("/voices/{voice_id:path}/preview")
+async def audio_voice_preview(
+    voice_id: str,
+    request: Request,
+    response_format: str = "mp3",
+    refresh: bool = False,
+    language: str = "",
+    key: str = Depends(require_bearer_key),
+):
+    from app.muse_engine.voice_speech import get_or_generate_preview
+    from app.muse_engine.voices import (
+        get_voice_language_group,
+        is_voice_allowed,
+        resolve_voice,
+    )
+
+    request.state.charge_key = False
+    allowed_langs = _allowed_voice_languages()
+    raw_voice = voice_id.strip()
+    voice_info = resolve_voice(raw_voice, language=language, allowed_languages=allowed_langs)
+    if not voice_info:
+        raise openai_http_error(
+            400,
+            f"Voice '{raw_voice}' not found. See GET /v1/audio/voices for available voices.",
+            code="invalid_request",
+        )
+    if allowed_langs and not is_voice_allowed(voice_info, allowed_langs):
+        v_group = get_voice_language_group(voice_info)
+        raise openai_http_error(
+            400,
+            f"Voice '{voice_info['name']}' ({voice_info['id']}) language group '{v_group}' is disabled.",
+            code="invalid_request",
+        )
+    fmt = (response_format or "mp3").strip().lower()
+    if fmt not in {"mp3", "url", "json"}:
+        raise openai_http_error(
+            400,
+            f"Unsupported response_format '{response_format}'. Only 'mp3', 'url', and 'json' are supported.",
+            code="invalid_request",
+        )
+    try:
+        res = await asyncio.to_thread(get_or_generate_preview, voice_info, refresh=refresh)
+    except Exception as exc:  # noqa: BLE001
+        _map_engine_error(exc)
+
+    if fmt in {"url", "json"}:
+        base = request_public_base(request).rstrip("/")
+        return {
+            "voice_id": res["voice_id"],
+            "voice_name": res["voice_name"],
+            "language_group": res["language_group"],
+            "sample_text": res["sample_text"],
+            "cached": res["cached"],
+            "url": f"{base}/v1/voice-previews/{res['filename']}",
+            "bytes": res["bytes"],
+        }
+
+    return FileResponse(
+        res["file_path"],
+        media_type="audio/mpeg",
+        filename=res["filename"],
+        headers={
+            "Cache-Control": "public, max-age=86400",
+            "X-Voice-Preview-Cache": "HIT" if res["cached"] else "MISS",
+        },
+    )
+
+
+@router.get("/voice-previews/{filename}")
+async def serve_voice_preview(
+    filename: str,
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None, alias="x-api-key"),
+):
+    from app.muse_engine.voice_speech import VOICE_PREVIEW_DIR
+
+    settings = get_settings()
+    if not is_safe_media_name(filename):
+        raise openai_http_error(400, "非法文件名", code="invalid_media_name")
+    if settings.media_auth_required:
+        token = extract_api_key(authorization, x_api_key)
+        if token:
+            _, kind, row = validate_bearer_key_detailed(authorization, x_api_key)
+            request.state.key_kind = kind
+            request.state.key_id = int(row["id"]) if row else None
+            request.state.key_row = row
+            request.state.charge_key = False
+        elif get_session_user(request) and settings.console_generate_enabled:
+            request.state.charge_key = False
+        else:
+            raise openai_http_error(
+                401,
+                "Missing API key (Authorization: Bearer <key> or x-api-key)",
+                code="missing_api_key",
+            )
+    path = VOICE_PREVIEW_DIR / filename
+    if not path.is_file():
+        raise openai_http_error(404, "Voice preview not found", code="not_found")
+    return FileResponse(path, media_type="audio/mpeg", headers={"Cache-Control": "public, max-age=86400"})
+
+
+@router.post("/audio/speech")
+async def audio_speech_create(
+    request: Request,
+    key: str = Depends(require_bearer_key),
+):
+    from app.muse_engine.audio_format import AUDIO_MEDIA_TYPES
+    from app.muse_engine.model_aliases import resolve_model
+    from app.muse_engine.service import SpeechValidationError, media_url, synthesize_speech
+    from app.pool import store as pool_store
+
+    t0 = time.time()
+    try:
+        body = await request.json()
+    except Exception:
+        body = None
+    if not isinstance(body, dict):
+        raise openai_http_error(400, "invalid json body", code="invalid_request")
+
+    raw_model = str(body.get("model") or "muse-tts").strip() or "muse-tts"
+    maybe_check_model(request, raw_model)
+    resolved_model = resolve_model(raw_model, default="muse-tts")
+    if resolved_model != "muse-tts":
+        raise openai_http_error(
+            400, f"Model '{raw_model}' does not support speech synthesis", code="invalid_request"
+        )
+
+    text = str(body.get("input") or "").strip()
+    fmt = str(body.get("response_format") or "mp3").strip().lower()
+    speed_val: float | None = None
+    if body.get("speed") is not None:
+        try:
+            speed_val = float(body["speed"])
+        except (TypeError, ValueError) as exc:
+            raise openai_http_error(400, "speed must be a number", code="invalid_request") from exc
+    timeout_val: int | None = None
+    if body.get("timeout") is not None:
+        try:
+            timeout_val = int(body["timeout"])
+        except (TypeError, ValueError) as exc:
+            raise openai_http_error(400, "timeout must be an integer", code="invalid_request") from exc
+
+    normalize_val = True if body.get("normalize") is None else bool(body.get("normalize"))
+    allowed_langs = _allowed_voice_languages()
+
+    try:
+        res = await synthesize_speech(
+            text=text,
+            voice=body.get("voice"),
+            language=body.get("language"),
+            instructions=body.get("instructions"),
+            speed=speed_val,
+            response_format=fmt,
+            timeout=timeout_val,
+            normalize=normalize_val,
+            allowed_languages=allowed_langs,
+        )
+        base = request_public_base(request)
+        m_url = media_url(res["filename"], base_url=base)
+        acc_id = str(res.get("account_id") or "")
+        acc_label = ""
+        if acc_id:
+            try:
+                acc_label = str((pool_store.get(acc_id) or {}).get("label") or "")
+            except Exception:
+                acc_label = ""
+        write_call_log(
+            path="/v1/audio/speech",
+            method="POST",
+            api_type="audio",
+            model=raw_model,
+            status=200,
+            latency_ms=int((time.time() - t0) * 1000),
+            source=source_for_request(request),
+            key=key,
+            prompt_preview=text[:160],
+            media_urls=[m_url],
+            account=acc_label,
+            account_id=acc_id or None,
+            log=res.get("log"),
+            attempts=res.get("attempts"),
+        )
+        if fmt in {"url", "json"}:
+            return {
+                "created": int(time.time()),
+                "model": raw_model,
+                "voice": res["voice_id"],
+                "voice_name": res["voice_name"],
+                "url": m_url,
+                "kind": "audio",
+                "bytes": res["bytes"],
+            }
+        return FileResponse(
+            res["file_path"],
+            media_type=AUDIO_MEDIA_TYPES.get(fmt, "application/octet-stream"),
+            filename=res["filename"],
+            headers={
+                "Cache-Control": "public, max-age=86400",
+                "X-Muse-Media-Url": m_url,
+                "X-Audio-Converted": "1" if res.get("converted") else "0",
+                "X-Audio-Normalized": "1" if res.get("normalized") else "0",
+            },
+        )
+    except SpeechValidationError as exc:
+        raise openai_http_error(400, str(exc), code="invalid_request") from exc
+    except Exception as exc:  # noqa: BLE001
+        if getattr(exc, "status_code", None):
+            raise
+        write_call_log(
+            path="/v1/audio/speech",
+            method="POST",
+            api_type="audio",
+            model=raw_model,
+            status=502,
+            latency_ms=int((time.time() - t0) * 1000),
+            source=source_for_request(request),
+            key=key,
+            error=str(exc),
+            prompt_preview=text[:160],
+        )
+        _map_engine_error(exc)
 
 
 @router.get("/media/{name}")
@@ -801,6 +1265,14 @@ async def get_media(
             ".gif": "image/gif",
             ".mp4": "video/mp4",
             ".webm": "video/webm",
+            ".mp3": "audio/mpeg",
+            ".wav": "audio/wav",
+            ".opus": "audio/opus",
+            ".flac": "audio/flac",
+            ".aac": "audio/aac",
+            ".ogg": "audio/ogg",
+            ".m4a": "audio/mp4",
+            ".pcm": "audio/pcm",
         }
         return FileResponse(path, media_type=media_types.get(suffix))
     raise openai_http_error(404, "media not found", code="not_found")

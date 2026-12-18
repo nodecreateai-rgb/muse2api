@@ -144,10 +144,13 @@ input[type=checkbox]{width:15px;height:15px;accent-color:var(--accent);cursor:po
 /* generate: reference images / video */
 .refs{display:flex;flex-wrap:wrap;gap:8px;border-radius:10px}
 .refs.drag{outline:2px dashed var(--accent);outline-offset:4px}
-.rth{position:relative;width:64px;height:64px;border-radius:8px;overflow:hidden;border:1px solid var(--line)}
-.rth img{width:100%;height:100%;object-fit:cover;display:block}
-.rth button{position:absolute;top:2px;right:2px;width:18px;height:18px;border-radius:50%;border:0;background:rgba(17,24,39,.7);color:#fff;font-size:13px;line-height:18px;cursor:pointer;padding:0}
-.radd{width:64px;height:64px;border:1.5px dashed #c9cfdb;border-radius:8px;display:flex;align-items:center;justify-content:center;color:var(--muted);cursor:pointer;font-size:24px}
+.rth{position:relative;width:72px;height:72px;border-radius:8px;overflow:hidden;border:1px solid var(--line);background:#f3f4f6}
+.rth img,.rth video{width:100%;height:100%;object-fit:cover;display:block}
+.rth .raud{width:100%;height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:4px;font-size:11px;text-align:center;color:var(--text);word-break:break-all}
+.rth .rtag{position:absolute;left:2px;bottom:2px;background:rgba(17,24,39,.78);color:#fff;font-size:10px;line-height:15px;padding:0 4px;border-radius:4px;cursor:pointer;border:0;max-width:66px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rth .rtag:hover{background:var(--accent)}
+.rth button.rdel{position:absolute;top:2px;right:2px;width:18px;height:18px;border-radius:50%;border:0;background:rgba(17,24,39,.72);color:#fff;font-size:13px;line-height:18px;cursor:pointer;padding:0}
+.radd{width:72px;height:72px;border:1.5px dashed #c9cfdb;border-radius:8px;display:flex;align-items:center;justify-content:center;color:var(--muted);cursor:pointer;font-size:24px}
 .radd:hover{border-color:var(--accent);color:var(--accent)}
 .thumb video{width:100%;height:100%;object-fit:cover;display:block}
 .c-pts{background:#fff4de;color:#b45309}
@@ -227,7 +230,7 @@ input[type=checkbox]{width:15px;height:15px;accent-color:var(--accent);cursor:po
 .gengallery .card-h{flex-shrink:0}
 .gengallery .jobs{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;align-content:start;-webkit-overflow-scrolling:touch}
 .genform .muted{color:var(--muted);margin-left:4px}
-.mtabs{display:grid;grid-template-columns:repeat(4,1fr);background:var(--graybg);border-radius:10px;padding:3px;gap:2px;margin-bottom:4px}
+.mtabs{display:grid;grid-template-columns:repeat(5,1fr);background:var(--graybg);border-radius:10px;padding:3px;gap:2px;margin-bottom:4px}
 .mtabs button{border:0;background:transparent;height:32px;border-radius:8px;font-size:13px;cursor:pointer;color:var(--muted);transition:.12s}
 .mtabs button:hover{color:var(--text)}
 .mtabs button.on{background:#fff;color:var(--accent);font-weight:600;box-shadow:0 1px 3px rgba(0,0,0,.1)}

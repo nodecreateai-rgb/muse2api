@@ -14,6 +14,7 @@ from typing import Any, AsyncIterator, Iterator
 from app.muse_engine.config import EngineConfig, load_engine_config
 from app.muse_engine.engine import (
     MuseAuthError,
+    MuseCheckpointError,
     MuseEngine,
     MuseGenerationError,
     MuseProxyError,
@@ -79,6 +80,68 @@ _cfg: EngineConfig | None = None
 _lock = threading.Lock()
 _gen_sem: asyncio.Semaphore | None = None
 _sticky_id: str | None = None
+_RELOGIN_LOCKS: dict[str, threading.Lock] = {}
+_RELOGIN_LOCKS_GUARD = threading.Lock()
+_LAST_RELOGIN_OK: dict[str, float] = {}
+
+
+def _get_relogin_lock(aid: str) -> threading.Lock:
+    with _RELOGIN_LOCKS_GUARD:
+        lock = _RELOGIN_LOCKS.get(aid)
+        if lock is None:
+            lock = threading.Lock()
+            _RELOGIN_LOCKS[aid] = lock
+        return lock
+
+
+def _drop_protocol_worker_safe(aid: str) -> None:
+    try:
+        from app.muse_engine.protocol_pool import drop_worker
+
+        drop_worker(aid)
+    except Exception:
+        pass
+
+
+def _run_coro_sync(coro_fn):
+    """Run an async coroutine function whether or not an event loop is already active."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro_fn())
+
+    box: dict[str, Any] = {}
+
+    def _runner() -> None:
+        try:
+            box["res"] = asyncio.run(coro_fn())
+        except BaseException as exc:  # noqa: BLE001
+            box["err"] = exc
+
+    th = threading.Thread(target=_runner, daemon=True)
+    th.start()
+    th.join()
+    if "err" in box:
+        raise box["err"]
+    return box.get("res")
+
+
+def _proxy_dict_to_url(proxy: dict | None) -> str:
+    if not proxy:
+        return ""
+    from urllib.parse import quote, urlsplit, urlunsplit
+    from app.muse_engine.browser_proxy import normalize_proxy_dict
+
+    norm = normalize_proxy_dict(proxy)
+    if not norm or not norm.get("server"):
+        return ""
+    parts = urlsplit(norm["server"])
+    user = norm.get("username")
+    pwd = norm.get("password")
+    if user is None and pwd is None:
+        return norm["server"]
+    auth = quote(str(user or ""), safe="") + ":" + quote(str(pwd or ""), safe="")
+    return urlunsplit((parts.scheme, f"{auth}@{parts.netloc}", "", "", ""))
 
 EMPTY_POOL_MSG = (
     "号池无可用账号（需 enabled + hatch_sess）。"
@@ -184,7 +247,12 @@ def _pick(force_rotate: bool = False, exclude_ids: set[str] | None = None) -> di
 
             if has_warm_worker(_sticky_id):
                 warm = pool_store.get_public(_sticky_id, include_secrets=True)
-                if warm and warm.get("enabled", 1) and warm.get("assigned") != 0:
+                if (
+                    warm
+                    and warm.get("enabled", 1)
+                    and warm.get("assigned") != 0
+                    and not pool_store.is_quota_exhausted(warm.get("quota"))
+                ):
                     cd = warm.get("cooldown_until")
                     if not (cd and int(cd) > int(time.time())):
                         _sticky_id = str(warm["id"])
@@ -201,7 +269,12 @@ def _pick(force_rotate: bool = False, exclude_ids: set[str] | None = None) -> di
                 if wid in blocked:
                     continue
                 warm = pool_store.get_public(wid, include_secrets=True)
-                if not warm or not warm.get("enabled", 1) or warm.get("assigned") == 0:
+                if (
+                    not warm
+                    or not warm.get("enabled", 1)
+                    or warm.get("assigned") == 0
+                    or pool_store.is_quota_exhausted(warm.get("quota"))
+                ):
                     continue
                 cd = warm.get("cooldown_until")
                 if cd and int(cd) > int(time.time()):
@@ -225,34 +298,130 @@ def _pick(force_rotate: bool = False, exclude_ids: set[str] | None = None) -> di
     return acc
 
 
+def _renew_session_with_proxy_fallback(
+    aid: str,
+    cookies: dict[str, str],
+    expires: dict,
+    *,
+    proxy: dict | None,
+    wake_vm: bool,
+    require_assigned: bool = True,
+) -> tuple[dict[str, Any], dict | None]:
+    """Call renew_session_http; on proxy transport error, try one fresh pool proxy (never direct)."""
+    try:
+        res = MuseEngine.renew_session_http(
+            cookies,
+            expires,
+            wake_vm=wake_vm,
+            proxy=proxy,
+            require_assigned=require_assigned,
+        )
+        return res, proxy
+    except MuseProxyError as first_exc:
+        if "407" in str(first_exc) or (proxy and (proxy.get("username") or proxy.get("password"))):
+            raise
+        fresh_server = _proxy_server_for(aid)
+        cur_server = (proxy or {}).get("server") or ""
+        if not fresh_server or fresh_server == cur_server:
+            raise
+        fresh_proxy = {"server": fresh_server}
+        res = MuseEngine.renew_session_http(
+            cookies,
+            expires,
+            wake_vm=wake_vm,
+            proxy=fresh_proxy,
+            require_assigned=require_assigned,
+        )
+        try:
+            pool_store.update(aid, proxy=fresh_proxy)
+        except Exception:
+            pass
+        return res, fresh_proxy
+
+
 def _renew_if_needed(
-    acc: dict[str, Any], *, skip_http_if_warm: bool = False
+    acc: dict[str, Any], *, skip_http_if_warm: bool = False, allow_relogin: bool = True
 ) -> tuple[dict[str, str], dict]:
+    aid = str(acc["id"])
     cookies = dict(acc.get("cookies") or {})
     expires = dict(acc.get("cookies_exp") or {})
     if not cookies:
-        cookies, expires = pool_store.get_cookies(str(acc["id"]))
+        cookies, expires = pool_store.get_cookies(aid)
     if skip_http_if_warm and engine_backend() == "protocol":
         try:
             from app.muse_engine.protocol_pool import has_warm_worker
 
-            if has_warm_worker(str(acc.get("id") or "")) and cookies:
+            if has_warm_worker(aid) and cookies:
                 return cookies, expires
         except Exception:
             pass
     proxy = _account_proxy(acc)
     protocol_mode = engine_backend() == "protocol"
     try:
-        result = MuseEngine.renew_session_http(
-            cookies, expires, wake_vm=not protocol_mode, proxy=proxy
+        if not cookies.get("hatch_sess"):
+            raise MuseAuthError("missing_hatch_sess")
+        result, proxy = _renew_session_with_proxy_fallback(
+            aid,
+            cookies,
+            expires,
+            proxy=proxy,
+            wake_vm=not protocol_mode,
+            require_assigned=True,
         )
-    except MuseAuthError:
-        pool_store.update(str(acc["id"]), ok=False, checked=True)
+    except MuseCheckpointError as cp_exc:
+        _mark_checkpoint_invalid(
+            aid,
+            checkpoint_url=cp_exc.checkpoint_url,
+            message=str(cp_exc),
+            cookies=cookies,
+            cookies_exp=expires,
+        )
         raise
+    except MuseAuthError as auth_exc:
+        if not allow_relogin:
+            pool_store.update(aid, ok=False, checked=True, last_error=str(auth_exc)[:300])
+            raise
+        try:
+            relogged = relogin_account(aid, force=True, verify_session=True)
+        except MuseCheckpointError as cp_exc:
+            _mark_checkpoint_invalid(
+                aid,
+                checkpoint_url=cp_exc.checkpoint_url,
+                message=str(cp_exc),
+            )
+            raise
+        except Exception as relog_exc:
+            pool_store.update(aid, ok=False, checked=True, last_error=str(relog_exc)[:300])
+            raise
+        new_cookies, new_exp = pool_store.get_cookies(aid)
+        if relogged.get("checkpoint_required"):
+            cp_msg = relogged.get("error") or relogged.get("message") or "账号触发 Meta 安全检查点"
+            raise MuseCheckpointError(cp_msg, checkpoint_url=str(relogged.get("checkpoint_url") or ""))
+        if not relogged.get("assigned"):
+            raise MuseGenerationError(
+                relogged.get("message") or "自动重登成功，但工作区暂未分配"
+            )
+        if protocol_mode and isinstance(relogged.get("session"), dict):
+            try:
+                from app.muse_engine.protocol_client import HatchProtocolClient
+
+                HatchProtocolClient.remember_session(new_cookies, relogged["session"], proxy=_account_proxy(acc))
+            except Exception:
+                pass
+        return new_cookies, new_exp
     new_cookies = result.get("cookies") or cookies
     new_exp = result.get("cookies_exp") or result.get("expires") or expires
+    if result.get("checkpoint_required"):
+        cp_msg = _mark_checkpoint_invalid(
+            aid,
+            checkpoint_url=str(result.get("checkpoint_url") or ""),
+            message=str(result.get("error") or result.get("message") or ""),
+            cookies=new_cookies,
+            cookies_exp=new_exp,
+        )
+        raise MuseCheckpointError(cp_msg, checkpoint_url=str(result.get("checkpoint_url") or ""))
     pool_store.apply_session_renewal(
-        str(acc["id"]), new_cookies, new_exp, ok=True,
+        aid, new_cookies, new_exp, ok=True,
         assigned=bool(result.get("assigned")),
     )
     if not result.get("assigned"):
@@ -284,6 +453,8 @@ def _messages_to_prompt(body: dict[str, Any]) -> str:
             for c in content:
                 if isinstance(c, dict) and c.get("type") in ("text", "input_text", "output_text"):
                     texts.append(str(c.get("text") or ""))
+                elif isinstance(c, dict) and c.get("type") in ("image_url", "input_image"):
+                    texts.append("[图片]")
                 elif isinstance(c, str):
                     texts.append(c)
             content = "\n".join(t for t in texts if t)
@@ -304,13 +475,68 @@ def _messages_to_prompt(body: dict[str, Any]) -> str:
     return "\n\n".join(parts).strip() or "hi"
 
 
+def _extract_chat_media_inputs(body: dict[str, Any]) -> tuple[str, list[str]]:
+    """Extract clean prompt text + ordered reference media URLs from chat messages/body."""
+    from app.muse_engine.prompts import _image_value, reference_list
+
+    refs: list[str] = reference_list(
+        body.get("images") if body.get("images") is not None else body.get("image_urls"),
+        [body.get("input_reference"), body.get("reference_image"), body.get("image_url"), body.get("image")],
+        "images",
+        {k: body.get(k) for k in ("videos", "audios", "files")},
+    )
+    text_parts: list[str] = []
+    msg_refs: list[str] = []
+    if body.get("prompt"):
+        text_parts.append(str(body["prompt"]).strip())
+    else:
+        for m in body.get("messages") or []:
+            if not isinstance(m, dict):
+                continue
+            role = str(m.get("role") or "user").strip().lower()
+            content = m.get("content")
+            msg_texts: list[str] = []
+            if isinstance(content, list):
+                for c in content:
+                    if isinstance(c, dict):
+                        t = c.get("type")
+                        if t in (None, "text", "input_text", "output_text") and c.get("text"):
+                            msg_texts.append(str(c["text"]).strip())
+                        elif t in ("image_url", "input_image", "video_url", "audio_url", "file_url"):
+                            ref = _image_value(c)
+                            if ref:
+                                msg_refs.append(ref)
+                    elif isinstance(c, str) and c.strip():
+                        msg_texts.append(c.strip())
+            elif isinstance(content, str) and content.strip():
+                msg_texts.append(content.strip())
+            joined = "\n".join(t for t in msg_texts if t)
+            if joined and role in ("user", "system", "developer"):
+                text_parts.append(joined)
+    if msg_refs:
+        from app.muse_engine.engine import MAX_REFERENCE_IMAGES
+        from app.muse_engine.prompts import PromptError
+
+        all_refs = refs + msg_refs
+        if len(all_refs) > MAX_REFERENCE_IMAGES:
+            raise PromptError(f"参考素材最多 {MAX_REFERENCE_IMAGES} 个（当前 {len(all_refs)} 个）")
+        refs = all_refs
+    prompt_text = "\n".join(t for t in text_parts if t).strip() or "根据参考素材创作"
+    return prompt_text, refs
+
+
 def _note_account_failure(acc_id: str, exc: Exception) -> None:
-    """Apply 403/408 cooldowns without leaking upstream payloads."""
+    """Apply quota-exhaustion and 403/408 cooldowns without leaking upstream payloads."""
     if not acc_id:
         return
     msg_l = str(exc)
     cfg2 = engine_config()
     try:
+        from app.muse_engine.quota_http import looks_like_quota_exhausted_text
+
+        if looks_like_quota_exhausted_text(msg_l):
+            pool_store.mark_quota_exhausted(acc_id, msg_l)
+            return
         if "403" in msg_l:
             pool_store.note_cooldown(
                 acc_id, int(getattr(cfg2, "acct_403_stop_hours", 24)) * 60
@@ -339,16 +565,25 @@ def _sync_chat_stream(
     cfg2 = engine_config()
     max_attempts = max(2, min(int(getattr(cfg2, "acct_rotate_attempts", 5) or 5), 8))
     tried_ids: set[str] = set()
+    relogged_ids: set[str] = set()
+    pending_retry_acc: dict[str, Any] | None = None
     skipped_renew_id: str | None = None
     retried_skipped_renew = False
     timing = timing if timing is not None else _new_request_timing()
     t0 = time.perf_counter()
-    for attempt in range(max_attempts + 1):
+    for attempt in range(max_attempts + 2):
         acc: dict[str, Any] = {}
         try:
-            t_pick = time.perf_counter()
-            acc = _pick(force_rotate=attempt > 0, exclude_ids=set(tried_ids))
-            timing["pick_ms"] = round((time.perf_counter() - t_pick) * 1000, 1)
+            if pending_retry_acc is not None:
+                acc = pending_retry_acc
+                pending_retry_acc = None
+                timing["pick_ms"] = 0.0
+            else:
+                if len(tried_ids) >= max_attempts:
+                    break
+                t_pick = time.perf_counter()
+                acc = _pick(force_rotate=attempt > 0, exclude_ids=set(tried_ids))
+                timing["pick_ms"] = round((time.perf_counter() - t_pick) * 1000, 1)
             aid = str(acc.get("id") or "")
             tried_ids.add(aid)
             timing["account_slot"] = _account_slot(aid)
@@ -361,7 +596,9 @@ def _sync_chat_stream(
                     warm = False
             timing["reuse"] = bool(warm)
             t_renew = time.perf_counter()
-            cookies, expires = _renew_if_needed(acc, skip_http_if_warm=warm)
+            cookies, expires = _renew_if_needed(
+                acc, skip_http_if_warm=warm, allow_relogin=aid not in relogged_ids
+            )
             timing["renew_ms"] = round((time.perf_counter() - t_renew) * 1000, 1)
             timing["renew_skipped"] = bool(warm and timing["renew_ms"] < 50)
             timeline: list[dict[str, Any]] = []
@@ -399,6 +636,7 @@ def _sync_chat_stream(
                 if skipped_renew_id and not retried_skipped_renew:
                     # Only one account existed and it skipped HTTP renewal on warm check;
                     # allow one full HTTP renewal retry before giving up.
+                    pending_retry_acc = pool_store.get_public(skipped_renew_id, include_secrets=True)
                     tried_ids.discard(skipped_renew_id)
                     skipped_renew_id = None
                     retried_skipped_renew = True
@@ -406,6 +644,26 @@ def _sync_chat_stream(
                 break
             last_err = exc
             aid_fail = str(acc.get("id") or "")
+            if isinstance(exc, MuseAuthError) and aid_fail and aid_fail not in relogged_ids:
+                relogged_ids.add(aid_fail)
+                _drop_protocol_worker_safe(aid_fail)
+                try:
+                    relog_res = relogin_account(aid_fail, force=True, verify_session=True)
+                    if relog_res.get("ok") and relog_res.get("assigned", True):
+                        pending_retry_acc = pool_store.get_public(aid_fail, include_secrets=True)
+                        tried_ids.discard(aid_fail)
+                        continue
+                    cp_msg = relog_res.get("error") or relog_res.get("message") or "账号工作区不可用"
+                    last_err = (
+                        MuseCheckpointError(cp_msg, checkpoint_url=str(relog_res.get("checkpoint_url") or ""))
+                        if relog_res.get("checkpoint_required")
+                        else MuseGenerationError(cp_msg)
+                    )
+                    continue
+                except Exception as relog_exc:
+                    if isinstance(relog_exc, (MuseAuthError, MuseProxyError, MuseGenerationError)):
+                        last_err = relog_exc
+                    pool_store.update(aid_fail, ok=False, checked=True, last_error=str(relog_exc)[:300])
             if aid_fail and timing.get("renew_skipped") and not retried_skipped_renew:
                 skipped_renew_id = aid_fail
             _note_account_failure(aid_fail, exc)
@@ -471,7 +729,11 @@ async def stream_text_sse(
                 for frame in on_start():
                     yield frame
             while True:
-                kind, payload = await queue.get()
+                try:
+                    kind, payload = await asyncio.wait_for(queue.get(), timeout=8.0)
+                except asyncio.TimeoutError:
+                    yield b": keep-alive\n\n"
+                    continue
                 if kind == "delta":
                     for frame in on_delta(str(payload)):
                         yield frame
@@ -505,13 +767,367 @@ def _parse_timeout(value: Any) -> int | None:
         return None
 
 
+async def _chat_media_completion(
+    body: dict[str, Any],
+    *,
+    resolved_model: str,
+    response_model: str,
+    timeout: int | None,
+    stream: bool,
+) -> Any:
+    from fastapi.responses import StreamingResponse
+
+    from app.muse_engine.prompts import build_image_prompt, build_video_prompt, reference_kinds, videos_first
+
+    prompt_text, raw_refs = _extract_chat_media_inputs(body)
+    refs = await asyncio.to_thread(prepare_reference_images, raw_refs) if raw_refs else []
+    kinds = reference_kinds(refs)
+    expect = "video" if resolved_model == "muse-video" else "image"
+    if expect == "video":
+        v_mode = body.get("video_mode")
+        if str(v_mode or "").strip().lower() in ("edit", "restyle", "编辑") and refs:
+            refs, kinds = videos_first(refs, kinds)
+        aud_val = body.get("audio")
+        audio_flag = aud_val if isinstance(aud_val, bool) else None
+        api_prompt = build_video_prompt(
+            prompt_text,
+            duration=_parse_timeout(body.get("duration")),
+            size=body.get("size"),
+            aspect_ratio=body.get("aspect_ratio"),
+            resolution=body.get("resolution"),
+            video_mode=v_mode,
+            audio=audio_flag,
+            negative_prompt=body.get("negative_prompt"),
+            extra=body.get("extra"),
+            kinds=kinds,
+            ref_count=len(refs),
+        )
+        default_timeout = engine_config().video_timeout
+    else:
+        api_prompt = build_image_prompt(
+            prompt_text,
+            size=body.get("size"),
+            aspect_ratio=body.get("aspect_ratio"),
+            resolution=body.get("resolution"),
+            quality=body.get("quality"),
+            negative_prompt=body.get("negative_prompt"),
+            extra=body.get("extra"),
+            kinds=kinds,
+            ref_count=len(refs),
+        )
+        default_timeout = engine_config().image_timeout
+
+    base_url = body.get("_base_url")
+    cid = "chatcmpl-" + uuid.uuid4().hex[:12]
+
+    if not stream:
+        res, _acc = await asyncio.to_thread(
+            run_generation,
+            api_prompt,
+            expect,
+            timeout or default_timeout,
+            reference_images=refs,
+        )
+        m_url = media_url(res["filename"], base_url=base_url)
+        reply = f"![video]({m_url})" if expect == "video" else f"![image]({m_url})"
+        return {
+            "id": cid,
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": response_model,
+            "resolved_model": resolved_model,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": reply},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        }
+
+    async def sse_gen() -> AsyncIterator[bytes]:
+        try:
+            res, _acc = await asyncio.to_thread(
+                run_generation,
+                api_prompt,
+                expect,
+                timeout or default_timeout,
+                reference_images=refs,
+            )
+            m_url = media_url(res["filename"], base_url=base_url)
+            reply = f"![video]({m_url})" if expect == "video" else f"![image]({m_url})"
+            delta_payload = {
+                "id": cid,
+                "object": "chat.completion.chunk",
+                "created": int(time.time()),
+                "model": response_model,
+                "choices": [{"index": 0, "delta": {"role": "assistant", "content": reply}, "finish_reason": None}],
+            }
+            done_payload = {
+                "id": cid,
+                "object": "chat.completion.chunk",
+                "created": int(time.time()),
+                "model": response_model,
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            }
+            yield f"data: {json.dumps(delta_payload, ensure_ascii=False)}\n\n".encode()
+            yield f"data: {json.dumps(done_payload, ensure_ascii=False)}\n\n".encode()
+            yield b"data: [DONE]\n\n"
+        except Exception as exc:  # noqa: BLE001
+            err = {"error": {"message": str(exc), "type": "server_error", "code": "muse_engine_error"}}
+            yield f"data: {json.dumps(err, ensure_ascii=False)}\n\n".encode()
+            yield b"data: [DONE]\n\n"
+
+    return StreamingResponse(
+        sse_gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+class SpeechValidationError(ValueError):
+    """Raised on invalid TTS parameters (voice, input text, response_format)."""
+
+
+def _extract_last_user_text(body: dict[str, Any]) -> str:
+    prompt_text, _refs = _extract_chat_media_inputs(body)
+    if prompt_text.strip():
+        return prompt_text.strip()
+    msgs = body.get("messages") or []
+    for msg in reversed(msgs):
+        if isinstance(msg, dict):
+            content = msg.get("content")
+            if isinstance(content, str) and content.strip():
+                return content.strip()
+    return ""
+
+
+async def synthesize_speech(
+    *,
+    text: str,
+    voice: str | None = None,
+    language: str | None = None,
+    instructions: str | None = None,
+    speed: float | None = None,
+    response_format: str = "mp3",
+    timeout: int | None = None,
+    normalize: bool = True,
+    allowed_languages: list[str] | None = None,
+) -> dict[str, Any]:
+    """Validate TTS inputs, synthesize via Muse audio generator, and convert/normalize output."""
+    from app.muse_engine.audio_format import (
+        BINARY_SPEECH_FORMATS,
+        SUPPORTED_SPEECH_FORMATS,
+        process_speech_audio,
+    )
+    from app.muse_engine.voice_speech import build_speech_prompt, preprocess_speech_text
+    from app.muse_engine.voices import (
+        get_voice_language_code,
+        is_voice_allowed,
+        resolve_voice,
+    )
+
+    clean_text = str(text or "").strip()
+    if not clean_text or len(clean_text) > 4096:
+        raise SpeechValidationError("input must be non-empty and up to 4096 characters")
+
+    fmt = (response_format or "mp3").strip().lower()
+    if fmt not in SUPPORTED_SPEECH_FORMATS:
+        raise SpeechValidationError(
+            f"Unsupported response_format '{response_format}'. Supported: {', '.join(sorted(SUPPORTED_SPEECH_FORMATS))}."
+        )
+
+    voice_info = resolve_voice(
+        voice,
+        language=language,
+        allowed_languages=allowed_languages,
+    )
+    if not voice_info:
+        raise SpeechValidationError(
+            f"Voice '{voice or ''}' not found. See GET /v1/audio/voices for available voices."
+        )
+    if allowed_languages and not is_voice_allowed(voice_info, allowed_languages):
+        raise SpeechValidationError(
+            f"Voice '{voice_info['name']}' ({voice_info['id']}) language is not enabled."
+        )
+
+    lang_code = get_voice_language_code(voice_info)
+    processed_text = preprocess_speech_text(clean_text, lang_code)
+    if not processed_text:
+        raise SpeechValidationError(
+            "input has no speakable text left after removing unsupported bracket tags"
+        )
+
+    target_bin_fmt = fmt if fmt in BINARY_SPEECH_FORMATS else "mp3"
+    upstream_fmt = "wav" if target_bin_fmt in ("wav", "flac", "pcm") else "mp3"
+    output_filename = f"tts-{uuid.uuid4().hex[:10]}.{upstream_fmt}"
+    prompt = build_speech_prompt(
+        text=processed_text,
+        voice_id=voice_info["id"],
+        voice_name=voice_info["name"],
+        instructions=instructions,
+        speed=speed,
+        language=lang_code,
+        output_format=upstream_fmt,
+        output_filename=output_filename,
+        already_preprocessed=True,
+    )
+
+    res, acc_id = await asyncio.to_thread(
+        run_generation,
+        prompt,
+        "audio",
+        int(timeout or 180),
+        expected_filename=output_filename,
+    )
+    src_path = str(res["path"])
+    final_path, converted, normalized = await asyncio.to_thread(
+        process_speech_audio,
+        src_path,
+        target_bin_fmt,
+        normalize=normalize,
+    )
+    final_filename = final_path.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    import os
+
+    final_size = os.path.getsize(final_path) if os.path.isfile(final_path) else int(res.get("size") or 0)
+    return {
+        "file_path": final_path,
+        "filename": final_filename,
+        "bytes": final_size,
+        "format": fmt,
+        "binary_format": target_bin_fmt,
+        "voice_id": voice_info["id"],
+        "voice_name": voice_info["name"],
+        "language_code": lang_code,
+        "converted": converted,
+        "normalized": normalized,
+        "account_id": acc_id,
+        "log": res.get("_engine_log"),
+        "attempts": res.get("_engine_attempts"),
+    }
+
+
+async def _chat_speech_completion(
+    body: dict[str, Any],
+    *,
+    resolved_model: str,
+    response_model: str,
+    timeout: int | None,
+    stream: bool,
+) -> Any:
+    from fastapi.responses import StreamingResponse
+
+    text = _extract_last_user_text(body)
+    audio_opts = body.get("audio") if isinstance(body.get("audio"), dict) else {}
+    voice = body.get("voice") or audio_opts.get("voice")
+    req_fmt = str(audio_opts.get("format") or body.get("response_format") or "mp3").strip().lower()
+    if req_fmt in ("url", "json"):
+        req_fmt = "mp3"
+    speed = body.get("speed")
+    language = body.get("language")
+    instructions = body.get("instructions")
+    base_url = body.get("_base_url")
+    cid = "chatcmpl-" + uuid.uuid4().hex[:12]
+
+    if not stream:
+        res = await synthesize_speech(
+            text=text,
+            voice=voice,
+            language=language,
+            instructions=instructions,
+            speed=speed,
+            response_format=req_fmt,
+            timeout=timeout,
+        )
+        m_url = media_url(res["filename"], base_url=base_url)
+        reply = f"[audio]({m_url})"
+        return {
+            "id": cid,
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": response_model,
+            "resolved_model": resolved_model,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": reply},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+        }
+
+    async def sse_gen() -> AsyncIterator[bytes]:
+        try:
+            res = await synthesize_speech(
+                text=text,
+                voice=voice,
+                language=language,
+                instructions=instructions,
+                speed=speed,
+                response_format=req_fmt,
+                timeout=timeout,
+            )
+            m_url = media_url(res["filename"], base_url=base_url)
+            reply = f"[audio]({m_url})"
+            delta_payload = {
+                "id": cid,
+                "object": "chat.completion.chunk",
+                "created": int(time.time()),
+                "model": response_model,
+                "choices": [{"index": 0, "delta": {"role": "assistant", "content": reply}, "finish_reason": None}],
+            }
+            done_payload = {
+                "id": cid,
+                "object": "chat.completion.chunk",
+                "created": int(time.time()),
+                "model": response_model,
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            }
+            yield f"data: {json.dumps(delta_payload, ensure_ascii=False)}\n\n".encode()
+            yield f"data: {json.dumps(done_payload, ensure_ascii=False)}\n\n".encode()
+            yield b"data: [DONE]\n\n"
+        except Exception as exc:  # noqa: BLE001
+            err = {"error": {"message": str(exc), "type": "server_error", "code": "muse_engine_error"}}
+            yield f"data: {json.dumps(err, ensure_ascii=False)}\n\n".encode()
+            yield b"data: [DONE]\n\n"
+
+    return StreamingResponse(
+        sse_gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
 async def chat_completions(body: dict[str, Any]) -> Any:
     """Return StreamingResponse-compatible SSE OR dict for OpenAI /v1/chat/completions."""
-    prompt = _messages_to_prompt(body)
+    from app.muse_engine.model_aliases import resolve_model
+
+    raw_model = str(body.get("model") or "").strip()
+    resolved_model = resolve_model(raw_model, default="muse-spark")
+    model = raw_model or resolved_model
     stream = bool(body.get("stream"))
-    model = body.get("model") or "muse-spark"
-    timing = _new_request_timing()
     timeout_i = _parse_timeout(body.get("timeout"))
+    if resolved_model in ("muse-image", "muse-video"):
+        return await _chat_media_completion(
+            body,
+            resolved_model=resolved_model,
+            response_model=model,
+            timeout=timeout_i,
+            stream=stream,
+        )
+    if resolved_model == "muse-tts":
+        return await _chat_speech_completion(
+            body,
+            resolved_model=resolved_model,
+            response_model=model,
+            timeout=timeout_i,
+            stream=stream,
+        )
+    prompt = _messages_to_prompt(body)
+    timing = _new_request_timing()
 
     if not stream:
         text, timing = await run_text_completion(prompt, timeout=timeout_i, timing=timing)
@@ -536,6 +1152,16 @@ async def chat_completions(body: dict[str, Any]) -> Any:
         }
 
     cid = "chatcmpl-" + uuid.uuid4().hex[:12]
+
+    def _on_start() -> list[bytes]:
+        payload = {
+            "id": cid,
+            "object": "chat.completion.chunk",
+            "created": int(time.time()),
+            "model": model,
+            "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}],
+        }
+        return [f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode()]
 
     def _on_delta(d: str) -> list[bytes]:
         payload = {
@@ -578,6 +1204,7 @@ async def chat_completions(body: dict[str, Any]) -> Any:
         prompt=prompt,
         timeout=timeout_i,
         timing=timing,
+        on_start=_on_start,
         on_delta=_on_delta,
         on_done=_on_done,
         on_error=_on_error,
@@ -592,10 +1219,13 @@ async def responses_completions(body: dict[str, Any]) -> Any:
         responses_non_stream_payload,
         responses_to_chat,
     )
+    from app.muse_engine.model_aliases import resolve_model
 
     chat_body = responses_to_chat(body)
+    raw_model = str(chat_body.get("model") or "").strip()
+    resolved_model = resolve_model(raw_model, default="muse-spark")
+    model = raw_model or resolved_model
     prompt = _messages_to_prompt(chat_body)
-    model = str(chat_body.get("model") or "muse-spark")
     stream = bool(chat_body.get("stream"))
     timeout_i = _parse_timeout(chat_body.get("timeout"))
     timing = _new_request_timing()
@@ -630,10 +1260,13 @@ async def anthropic_messages(body: dict[str, Any]) -> Any:
         anthropic_non_stream_payload,
         estimate_tokens,
     )
+    from app.muse_engine.model_aliases import resolve_model
 
     chat_body = anthropic_messages_to_chat(body)
+    raw_model = str(chat_body.get("model") or "").strip()
+    resolved_model = resolve_model(raw_model, default="muse-spark")
+    model = raw_model or resolved_model
     prompt = _messages_to_prompt(chat_body)
-    model = str(chat_body.get("model") or "muse-spark")
     stream = bool(chat_body.get("stream"))
     timeout_i = _parse_timeout(chat_body.get("timeout"))
     timing = _new_request_timing()
@@ -660,14 +1293,10 @@ async def anthropic_messages(body: dict[str, Any]) -> Any:
     )
 
 
-def local_models() -> dict[str, Any]:
-    models = [
-        {"id": "muse-spark", "object": "model", "owned_by": "muse"},
-        {"id": "muse-image", "object": "model", "owned_by": "muse"},
-        {"id": "muse-video", "object": "model", "owned_by": "muse"},
-        {"id": "gpt-4o-mini", "object": "model", "owned_by": "muse-alias"},
-    ]
-    return {"object": "list", "data": models}
+def local_models(*, include_aliases: bool = False) -> dict[str, Any]:
+    from app.muse_engine.model_aliases import model_catalog
+
+    return model_catalog(include_aliases=include_aliases)
 
 
 def _proxy_server_for(aid: str) -> str:
@@ -685,178 +1314,359 @@ def _proxy_server_for(aid: str) -> str:
     return pick_proxy(getattr(get_settings(), "proxies", "") or "") or ""
 
 
-def _lease_workspace(aid: str, server: str) -> None:
-    """用注册同一套协议租 standard 工作区。在独立线程里跑，避免挡住正在运行的事件循环。"""
-
-    async def _run() -> None:
-        from app.signup.protocol import HttpMuseClient, MuseSession
-
-        cookies, _expires = pool_store.get_cookies(aid)
-        row = pool_store.get(aid) or {}
-        fp: dict[str, Any] = {}
-        raw = row.get("fingerprint_json")
-        if raw:
-            try:
-                parsed = json.loads(raw)
-                if isinstance(parsed, dict):
-                    fp = parsed
-            except json.JSONDecodeError:
-                fp = {}
-        sess = MuseSession(
-            cookies=dict(cookies),
-            fingerprint=fp,
-            proxy_url=server,
-            email=str(row.get("email") or ""),
-        )
-        sess.hatch_sess = cookies.get("hatch_sess") or ""
-        client = HttpMuseClient("https://muse.ai", proxy=server or None)
-        await client.lease_vm(sess)
-        if sess.cookies.get("hatch_sess"):
-            pool_store.update(aid, cookies=dict(sess.cookies))
-
-    def _worker() -> None:
-        asyncio.run(_run())
-
-    err: dict[str, BaseException] = {}
-
-    def _thread() -> None:
-        try:
-            _worker()
-        except BaseException as exc:  # noqa: BLE001
-            err["e"] = exc
-
-    th = threading.Thread(target=_thread, daemon=True)
-    th.start()
-    th.join()
-    if "e" in err:
-        raise err["e"]
+def _lease_workspace(aid: str, server: str) -> dict[str, Any]:
+    """用浏览器 TLS 指纹协议租 standard 工作区（兼容旧调用）。"""
+    return provision_vm(aid, vm_type="standard", proxy_override={"server": server} if server else None)
 
 
-def test_account_session(aid: str) -> dict[str, Any]:
-    cookies, expires = pool_store.get_cookies(aid)
-    if not cookies.get("hatch_sess"):
-        pool_store.update(aid, ok=False, checked=True)
-        return {"ok": False, "error": "missing_hatch_sess"}
-    server = _proxy_server_for(aid)
-    proxy = {"server": server} if server else None
+def _mark_checkpoint_invalid(
+    aid: str,
+    *,
+    checkpoint_url: str = "",
+    message: str = "",
+    cookies: dict[str, str] | None = None,
+    cookies_exp: dict | None = None,
+) -> str:
+    msg = (message or "").strip() or (
+        "账号触发 Meta 安全检查点 (checkpointRequired)，需在浏览器完成人机/身份验证"
+        + (f": {checkpoint_url}" if checkpoint_url else "")
+    )
+    kw: dict[str, Any] = {
+        "ok": False,
+        "assigned": False,
+        "checked": True,
+        "last_error": msg[:300],
+    }
+    if cookies and cookies.get("hatch_sess"):
+        kw["cookies"] = cookies
+        if cookies_exp is not None:
+            kw["cookies_exp"] = cookies_exp
+        kw["touch_keepalive"] = True
     try:
-        result = MuseEngine.renew_session_http(
-            cookies, expires, wake_vm=True, proxy=proxy, require_assigned=False
-        )
-        if not result.get("assigned") and server:
-            try:
-                _lease_workspace(aid, server)
-                cookies, expires = pool_store.get_cookies(aid)
-                result = MuseEngine.renew_session_http(
-                    cookies, expires, wake_vm=True, proxy=proxy
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("lease workspace %s failed: %s", aid, exc)
-        if server:
-            pool_store.update(aid, proxy={"server": server})
-        pool_store.apply_session_renewal(
+        pool_store.update(aid, **kw)
+    except Exception:
+        pass
+    _drop_protocol_worker_safe(aid)
+    return msg
+
+
+def _reconcile_session_result(
+    aid: str,
+    result: dict[str, Any],
+    cookies: dict[str, str],
+    expires: dict,
+    *,
+    proxy: dict | None = None,
+    relogged: bool = False,
+    method: str = "",
+) -> dict[str, Any]:
+    cur_cookies = dict(result.get("cookies") or cookies or {})
+    cur_exp = dict(result.get("cookies_exp") or result.get("expires") or expires or {})
+    assigned = bool(result.get("assigned"))
+    status = str(result.get("status") or ("assigned" if assigned else "none"))
+    vm_state = result.get("vm_state")
+    refreshed = bool(result.get("refreshed"))
+
+    if result.get("checkpoint_required"):
+        cp_url = str(result.get("checkpoint_url") or "")
+        cp_msg = _mark_checkpoint_invalid(
             aid,
-            result.get("cookies") or cookies,
-            result.get("cookies_exp") or result.get("expires") or expires,
-            ok=True,
-            assigned=bool(result.get("assigned")),
+            checkpoint_url=cp_url,
+            message=str(result.get("error") or result.get("message") or ""),
+            cookies=cur_cookies,
+            cookies_exp=cur_exp,
         )
-        assigned = bool(result.get("assigned"))
-        if not assigned:
-            try:
-                provision_vm(aid)
-                result = MuseEngine.renew_session_http(
-                    *pool_store.get_cookies(aid),
-                    wake_vm=True,
-                    proxy=proxy,
-                    require_assigned=False,
-                )
-                assigned = bool(result.get("assigned"))
-                pool_store.apply_session_renewal(
-                    aid,
-                    result.get("cookies") or cookies,
-                    result.get("cookies_exp") or expires,
-                    ok=True,
-                )
-            except Exception as _prov_err:  # noqa: BLE001
-                provision_error = str(_prov_err)[:160]
+        return {
+            "ok": False,
+            "relogged": relogged,
+            "method": method,
+            "assigned": False,
+            "checkpoint_required": True,
+            "checkpoint_url": cp_url,
+            "status": "unavailable",
+            "vm_state": None,
+            "refreshed": refreshed,
+            "error": cp_msg,
+            "message": cp_msg,
+            "note": cp_msg,
+            "cookies": cur_cookies,
+            "cookies_exp": cur_exp,
+            "session": result.get("session"),
+        }
+
+    provision_error = ""
+    if not assigned and status != "unavailable":
         try:
-            pool_store.update(aid, assigned=assigned)
+            provision_vm(aid, proxy_override=proxy)
+            result, proxy = _renew_session_with_proxy_fallback(
+                aid,
+                *pool_store.get_cookies(aid),
+                proxy=proxy,
+                wake_vm=True,
+                require_assigned=False,
+            )
+            if result.get("checkpoint_required"):
+                return _reconcile_session_result(
+                    aid, result, cur_cookies, cur_exp, proxy=proxy, relogged=relogged, method=method
+                )
+            cur_cookies = dict(result.get("cookies") or cur_cookies)
+            cur_exp = dict(result.get("cookies_exp") or result.get("expires") or cur_exp)
+            assigned = bool(result.get("assigned"))
+            status = str(result.get("status") or status)
+            vm_state = result.get("vm_state")
+            refreshed = refreshed or bool(result.get("refreshed"))
+        except MuseCheckpointError as cp_exc:
+            cp_msg = _mark_checkpoint_invalid(
+                aid,
+                checkpoint_url=cp_exc.checkpoint_url,
+                message=str(cp_exc),
+                cookies=cur_cookies,
+                cookies_exp=cur_exp,
+            )
+            return {
+                "ok": False,
+                "relogged": relogged,
+                "method": method,
+                "assigned": False,
+                "checkpoint_required": True,
+                "checkpoint_url": cp_exc.checkpoint_url,
+                "status": "unavailable",
+                "vm_state": None,
+                "refreshed": refreshed,
+                "error": cp_msg,
+                "message": cp_msg,
+                "note": cp_msg,
+                "cookies": cur_cookies,
+                "cookies_exp": cur_exp,
+                "session": result.get("session"),
+            }
+        except MuseAuthError:
+            raise
+        except Exception as _prov_err:  # noqa: BLE001
+            provision_error = str(_prov_err)[:160]
+
+    if proxy and not (pool_store.get_proxy(aid) or {}).get("server"):
+        try:
+            pool_store.update(aid, proxy=proxy)
         except Exception:
             pass
-        row2 = pool_store.get(aid) or {}
-        if not row2.get("expires_at"):
-            try:
-                pool_store.update(aid, expires_at=int(time.time()) + 30 * 86400)
-            except Exception:
-                pass
-        note = ""
-        if not assigned:
-            if "provision_error" in locals() and provision_error:
-                if "403" in provision_error:
-                    note = "账号未完成激活（需先 $1 验卡 + accept-tos），暂时无法租用工作区"
-                else:
-                    note = f"工作区租用失败：{provision_error}"
+    pool_store.apply_session_renewal(
+        aid,
+        cur_cookies,
+        cur_exp,
+        ok=True,
+        assigned=assigned,
+    )
+    note = ""
+    if not assigned:
+        if status == "unavailable":
+            note = "登录态有效，但工作区暂不可用 (status=unavailable)"
+        elif provision_error:
+            if "403" in provision_error:
+                note = "账号未完成激活（需先 $1 验卡 + accept-tos），暂时无法租用工作区"
             else:
-                note = "工作区尚未分配（等 VM 供货）"
-        return {
-            "ok": True,
-            "assigned": assigned,
-            "status": result.get("status") or "none",
-            "vm_state": result.get("vm_state"),
-            "message": result.get("message") or note,
-            "note": note or result.get("message") or "",
-        }
+                note = f"工作区租用失败：{provision_error}"
+        else:
+            note = str(result.get("message") or "") or "工作区尚未分配（等 VM 供货）"
+    return {
+        "ok": True,
+        "relogged": relogged,
+        "method": method,
+        "assigned": assigned,
+        "checkpoint_required": False,
+        "checkpoint_url": "",
+        "status": status,
+        "vm_state": vm_state,
+        "refreshed": refreshed,
+        "message": ("" if assigned else (result.get("message") or note)),
+        "note": note,
+        "cookies": cur_cookies,
+        "cookies_exp": cur_exp,
+        "session": result.get("session"),
+    }
+
+
+def _public_session_result(res: dict[str, Any]) -> dict[str, Any]:
+    return {
+        k: v
+        for k, v in res.items()
+        if k not in ("cookies", "cookies_exp", "session")
+    }
+
+
+_PREWARM_LOCK = threading.Lock()
+
+
+def prewarm_protocol_pool(*, max_accounts: int = 4) -> dict[str, Any]:
+    """Establish & maintain warm Noise WebSocket workers for healthy assigned accounts."""
+    if engine_backend() != "protocol":
+        return {"ok": True, "skipped": True, "reason": "not_protocol", "warmed": 0}
+    if not _PREWARM_LOCK.acquire(blocking=False):
+        return {"ok": True, "skipped": True, "reason": "busy", "warmed": 0}
+    try:
+        from app.muse_engine.protocol_pool import get_worker, has_warm_worker
+
+        now = int(time.time())
+        warmed = 0
+        failed = 0
+        candidates = []
+        for row in pool_store.list_raw():
+            if not row.get("enabled", 1) or row.get("ok") not in (1, True) or row.get("assigned") == 0:
+                continue
+            if pool_store.is_quota_exhausted(row.get("quota_cache")):
+                continue
+            cd = row.get("cooldown_until")
+            if cd and int(cd) > now:
+                continue
+            candidates.append(row)
+
+        for row in candidates[:max_accounts]:
+            aid = str(row["id"])
+            if has_warm_worker(aid):
+                continue
+            try:
+                acc = pool_store.get_public(aid, include_secrets=True) or row
+                cookies, _exp = _renew_if_needed(acc, skip_http_if_warm=False, allow_relogin=False)
+                proxy = _account_proxy(acc)
+                worker = get_worker(aid)
+
+                async def _warm_conn(w=worker, ck=cookies, px=proxy):
+                    await w.acquire(ck, px)
+                    await w.release()
+
+                worker.call(_warm_conn(), timeout=45)
+                warmed += 1
+            except Exception as exc:  # noqa: BLE001
+                failed += 1
+                logger.debug("protocol prewarm skipped for %s: %s", aid, exc)
+        return {"ok": True, "warmed": warmed, "failed": failed}
+    finally:
+        _PREWARM_LOCK.release()
+
+
+def test_account_session(aid: str, *, auto_relogin: bool = True) -> dict[str, Any]:
+    cookies, expires = pool_store.get_cookies(aid)
+    acc = pool_store.get(aid) or {"id": aid}
+    proxy = _account_proxy(acc)
+    if not proxy:
+        server = _proxy_server_for(aid)
+        proxy = {"server": server} if server else None
+    try:
+        if not cookies.get("hatch_sess"):
+            raise MuseAuthError("missing_hatch_sess")
+        try:
+            result, used_proxy = _renew_session_with_proxy_fallback(
+                aid,
+                cookies,
+                expires,
+                proxy=proxy,
+                wake_vm=True,
+                require_assigned=False,
+            )
+            reconciled = _reconcile_session_result(
+                aid, result, cookies, expires, proxy=used_proxy, relogged=False
+            )
+            return _public_session_result(reconciled)
+        except MuseAuthError:
+            if not auto_relogin or not pool_store.get_login_material(aid).get("can_relogin"):
+                raise
+            relog_res = relogin_account(aid, force=True, verify_session=True)
+            return _public_session_result(relog_res)
+    except MuseProxyError as exc:
+        msg = str(exc)
+        pool_store.update(aid, checked=True, last_error=msg[:300])
+        return {"ok": False, "proxy_error": True, "error": msg}
+    except MuseAuthError as exc:
+        msg = str(exc)
+        pool_store.update(aid, ok=False, checked=True, last_error=msg[:300])
+        return {"ok": False, "error": msg}
     except Exception as exc:  # noqa: BLE001
         msg = str(exc)
         geo_blocked = ("403" in msg) or ("地区" in msg) or ("access" in msg.lower())
         if geo_blocked:
             # 403 只说明出口/地区被拦，不能据此判定 Cookie 失效
-            pool_store.update(aid, checked=True)
+            pool_store.update(aid, checked=True, last_error=msg[:300])
             return {"ok": False, "geo_blocked": True, "error": msg}
-        pool_store.update(aid, ok=False, checked=True)
+        pool_store.update(aid, checked=True, last_error=msg[:300])
         return {"ok": False, "error": msg}
 
 
 # --- P3: image / video generation -------------------------------------------
 
-def provision_vm(aid: str, vm_type: str = "standard") -> dict[str, Any]:
-    """纯协议租用工作区 VM：POST /api/hatch/lease-vm {"vmType":"standard"}。"""
-    import requests
+def provision_vm(
+    aid: str,
+    vm_type: str = "standard",
+    *,
+    proxy_override: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """用浏览器 TLS 指纹（HttpMuseClient / curl_cffi）租用工作区 VM。"""
+    from app.signup.protocol import HttpMuseClient, MuseProtocolError, MuseSession
 
-    from app.config import get_settings
-    from app.muse_engine.browser_proxy import request_proxy_context
-    from app.signup.protocol import expand_proxy_sid, parse_proxy_list
-
-    cookies, _ = pool_store.get_cookies(aid)
+    cookies, expires = pool_store.get_cookies(aid)
     if not cookies.get("hatch_sess"):
         raise MuseAuthError("缺少 hatch_sess，无法租用工作区")
-    proxy = pool_store.get_proxy(aid)
-    if not proxy:
-        plist = parse_proxy_list(get_settings().proxies)
-        if plist:
-            proxy = {"server": expand_proxy_sid(plist[0])}
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36",
-        "Origin": "https://muse.ai",
-        "Referer": "https://muse.ai/thread/new",
-        "Sec-Fetch-Site": "same-origin",
-        "Sec-Fetch-Mode": "cors",
-        "Sec-Fetch-Dest": "empty",
-        "Content-Type": "application/json",
-        "Cookie": "; ".join(f"{k}={v}" for k, v in cookies.items() if v),
-    }
-    with request_proxy_context(proxy) as opts:
-        r = requests.post(
-            "https://muse.ai/api/hatch/lease-vm",
-            headers=headers,
-            json={"vmType": vm_type},
-            timeout=45,
-            **opts,
+    row = pool_store.get(aid) or {"id": aid}
+    proxy_dict = proxy_override if proxy_override is not None else _account_proxy(row)
+    if not proxy_dict:
+        server = _proxy_server_for(aid)
+        proxy_dict = {"server": server} if server else None
+    proxy_url = _proxy_dict_to_url(proxy_dict)
+
+    fp: dict[str, Any] = {}
+    raw_fp = row.get("fingerprint_json")
+    if raw_fp:
+        try:
+            parsed = json.loads(raw_fp)
+            if isinstance(parsed, dict):
+                fp = parsed
+        except json.JSONDecodeError:
+            fp = {}
+
+    async def _do_lease() -> tuple[dict[str, Any], MuseSession]:
+        sess = MuseSession(
+            cookies=dict(cookies),
+            cookies_exp=dict(expires or {}),
+            fingerprint=fp,
+            proxy_url=proxy_url,
+            email=str(row.get("email") or ""),
         )
-    if r.status_code != 200:
-        raise MuseGenerationError(f"lease-vm HTTP {r.status_code}: {r.text[:160]}")
-    data = r.json() if r.content else {}
+        sess.hatch_sess = cookies.get("hatch_sess") or ""
+        client = HttpMuseClient("https://muse.ai", proxy=proxy_url or None)
+        try:
+            data = await client.lease_vm(sess, vm_type)
+            return data, sess
+        except MuseProtocolError as exc:
+            if exc.status_code == 401:
+                raise MuseAuthError("会话认证失败 (/api/hatch/lease-vm HTTP 401)") from None
+            if exc.status_code == 403:
+                cp = MuseEngine.probe_unavailable_reason(dict(sess.cookies), proxy=proxy_dict)
+                if cp.get("checkpoint_required"):
+                    cp_url = str(cp.get("checkpoint_url") or "")
+                    raise MuseCheckpointError(
+                        "账号触发 Meta 安全检查点 (checkpointRequired)，需在浏览器完成人机/身份验证"
+                        + (f": {cp_url}" if cp_url else ""),
+                        checkpoint_url=cp_url,
+                    ) from None
+                # 某些已验卡账号尚未 accept-tos；补一次后再试 lease-vm。
+                try:
+                    await client.accept_tos(sess)
+                    data = await client.lease_vm(sess, vm_type)
+                    return data, sess
+                except MuseProtocolError as exc2:
+                    if exc2.status_code == 401:
+                        raise MuseAuthError("会话认证失败 (/api/hatch/lease-vm HTTP 401)") from None
+                    raise MuseGenerationError(
+                        f"lease-vm HTTP {exc2.status_code}: {exc2.message[:160]}"
+                    ) from None
+            raise MuseGenerationError(
+                f"lease-vm HTTP {exc.status_code}: {exc.message[:160]}"
+            ) from None
+
+    data, sess = _run_coro_sync(_do_lease)
+    new_cookies = dict(sess.cookies or cookies)
+    new_exp = {k: int(v) for k, v in (sess.cookies_exp or expires or {}).items() if v}
+    if new_cookies.get("hatch_sess"):
+        pool_store.update(aid, cookies=new_cookies, cookies_exp=new_exp or None, checked=True)
     if data.get("status") != "assigned" or not data.get("gatewayUrl"):
         raise MuseGenerationError(f"lease-vm 未返回 assigned: {str(data)[:160]}")
     pool_store.update(aid, assigned=True, ok=True, checked=True)
@@ -868,126 +1678,359 @@ def provision_vm(aid: str, vm_type: str = "standard") -> dict[str, Any]:
     }
 
 
-def relogin_password(aid: str) -> dict[str, Any]:
-    """纯协议密码重登：restart → send-otp → confirm-password，换新 hatch_sess。"""
-    import asyncio
+def relogin_account(
+    aid: str, *, force: bool = False, verify_session: bool = True
+) -> dict[str, Any]:
+    """纯协议自动重登（密码优先，不可用或未设密时自动走邮箱 OTP + Meta bootstrap）。"""
+    from app.config import get_settings
+    from app.signup import store as signup_store
+    from app.signup.protocol import (
+        MuseProtocolError,
+        MuseSession,
+        fresh_sticky_proxy,
+        get_muse_client,
+        pick_proxy,
+    )
 
-    from app.signup.protocol import HttpMuseClient, MuseSession
+    lock = _get_relogin_lock(aid)
+    with lock:
+        if not force and (time.monotonic() - _LAST_RELOGIN_OK.get(aid, 0.0) < 30.0):
+            cur_cookies, cur_exp = pool_store.get_cookies(aid)
+            if cur_cookies.get("hatch_sess"):
+                proxy = pool_store.get_proxy(aid)
+                try:
+                    res, _ = _renew_session_with_proxy_fallback(
+                        aid,
+                        cur_cookies,
+                        cur_exp,
+                        proxy=proxy,
+                        wake_vm=True,
+                        require_assigned=False,
+                    )
+                    pool_store.apply_session_renewal(
+                        aid,
+                        res.get("cookies") or cur_cookies,
+                        res.get("cookies_exp") or cur_exp,
+                        ok=True,
+                        assigned=bool(res.get("assigned")),
+                    )
+                    return {
+                        "ok": True,
+                        "cookies": res.get("cookies") or cur_cookies,
+                        "relogged": False,
+                        "reused_recent": True,
+                        "assigned": bool(res.get("assigned")),
+                        "status": res.get("status"),
+                        "vm_state": res.get("vm_state"),
+                        "message": res.get("message") or "",
+                        "session": res.get("session"),
+                    }
+                except Exception:
+                    pass
 
-    row = pool_store.get(aid) or {}
-    email = str(row.get("email") or "").strip()
-    pwd = pool_store.get_password(aid)
-    if not email or not pwd:
-        raise MuseAuthError("账号缺少邮箱或密码，无法自动重登")
+        mat = pool_store.get_login_material(aid)
+        email = mat["email"]
+        pwd = mat["password"]
+        mail_secret = dict(mat["mail_secret"] or {})
+        mail_ready = bool(mat["mail_ready"])
+        signup_item_id = mat["signup_item_id"]
+        if not email or (not pwd and not mail_ready):
+            raise MuseAuthError("账号缺少密码与可用邮箱物料，无法自动重登；请补充密码或重新导入 Cookie")
 
-    fp = None
-    if row.get("fingerprint_json"):
+        settings = get_settings()
+        proxies_raw = getattr(settings, "proxies", "") or ""
+        saved_proxy = mat["proxy"]
+        saved_url = _proxy_dict_to_url(saved_proxy)
+        if "{sid}" in proxies_raw:
+            init_proxy = fresh_sticky_proxy() or saved_url
+        else:
+            init_proxy = pick_proxy(proxies_raw) or saved_url
+
+        sess = MuseSession(
+            email=email,
+            fingerprint=dict(mat["fingerprint"] or {}),
+            proxy_url=init_proxy or "",
+        )
+        region = mat["region"] or "US"
+        tried_proxies: set[str] = ({init_proxy} if init_proxy else set())
+        login_method = ""
+
+        async def _run() -> None:
+            nonlocal login_method
+            client = get_muse_client(proxy=sess.proxy_url or None)
+
+            def _save_rotated_token() -> None:
+                rot = getattr(client, "rotated_refresh_token", "")
+                if rot and signup_item_id:
+                    try:
+                        signup_store.merge_secret(signup_item_id, {"refresh_token": rot})
+                    except Exception:
+                        pass
+                    mail_secret["refresh_token"] = rot
+                    try:
+                        client.rotated_refresh_token = ""
+                    except Exception:
+                        pass
+
+            otp_resp: dict[str, Any] | None = None
+            otp_sent_at = time.time() - 15
+            for pre_round in range(6):
+                client = get_muse_client(proxy=sess.proxy_url or None)
+                try:
+                    await client.restart(sess, resume=False)
+                    otp_sent_at = time.time() - 15
+                    otp_resp = await client.send_otp(sess, email, region)
+                    break
+                except MuseProtocolError as exc:
+                    if exc.status_code == 403 and pre_round < 5:
+                        nxt = fresh_sticky_proxy(exclude=tried_proxies)
+                        if nxt and nxt not in tried_proxies:
+                            tried_proxies.add(nxt)
+                            sess.proxy_url = nxt
+                            continue
+                    raise
+            assert otp_resp is not None
+
+            flow = str(otp_resp.get("flow") or "").lower()
+            has_acct = bool(otp_resp.get("has_muse_account"))
+            pla = bool(otp_resp.get("password_login_available"))
+            if flow == "register" and not has_acct:
+                raise MuseAuthError("Muse 返回 flow=register（账号未注册或已不存在），无法重登")
+
+            logged_in = False
+            if pwd and pla:
+                try:
+                    await client.confirm_password(sess, pwd, remember_device=True)
+                    logged_in = True
+                    login_method = "password"
+                except MuseProtocolError as exc:
+                    if not mail_ready or exc.status_code >= 500 or exc.status_code == 403:
+                        raise
+                    logger.warning(
+                        "relogin %s confirm-password failed (%s), falling back to email OTP",
+                        aid,
+                        exc.message,
+                    )
+
+            if not logged_in:
+                if not mail_ready:
+                    raise MuseAuthError(
+                        "该账号未开放密码登录或缺少密码，且无可用邮箱物料，无法自动重登"
+                    )
+                try:
+                    code = await client.fetch_otp_from_mail(
+                        email, mail_secret, lengths=(6, 8), since_ts=otp_sent_at
+                    )
+                finally:
+                    _save_rotated_token()
+                if not code:
+                    raise MuseAuthError("邮箱未收到登录验证码，自动重登失败")
+                otp_data = await client.confirm_otp(sess, code, remember_device=True)
+                if (
+                    isinstance(otp_data, dict)
+                    and otp_data.get("registration_state") == "completion_required"
+                ):
+                    raise MuseAuthError(
+                        "Muse 要求注册补全资料（completion_required），账号可能已被重置"
+                    )
+                login_method = "otp"
+
+            if sess.frl_access_token:
+                for b_round in range(3):
+                    client = get_muse_client(proxy=sess.proxy_url or None)
+                    try:
+                        await client.bootstrap(sess)
+                        break
+                    except MuseProtocolError as exc:
+                        if exc.status_code == 403 and b_round < 2:
+                            nxt = fresh_sticky_proxy(exclude=tried_proxies)
+                            if nxt and nxt not in tried_proxies:
+                                tried_proxies.add(nxt)
+                                sess.proxy_url = nxt
+                                continue
+                        raise
+
         try:
-            fp = json.loads(row["fingerprint_json"])
-        except Exception:
-            fp = None
-    proxy = pool_store.get_proxy(aid)
-    proxy_url = (proxy or {}).get("server") or None
+            _run_coro_sync(_run)
+        except MuseProtocolError as exc:
+            msg = f"自动重登协议错误 ({exc.status_code} {exc.message})"
+            pool_store.update(aid, ok=False, checked=True, last_error=msg[:300])
+            raise MuseAuthError(msg) from exc
+        except MuseAuthError as exc:
+            pool_store.update(aid, ok=False, checked=True, last_error=str(exc)[:300])
+            raise
+        except Exception as exc:  # noqa: BLE001
+            msg = f"自动重登异常: {exc}"[:300]
+            pool_store.update(aid, ok=False, checked=True, last_error=msg)
+            raise MuseAuthError(msg) from exc
 
-    sess = MuseSession(email=email, fingerprint=fp or {})
-    client = HttpMuseClient("https://muse.ai", proxy=proxy_url)
+        cookies = dict(sess.cookies or {})
+        cookies_exp = dict(getattr(sess, "cookies_exp", None) or {})
+        if not cookies.get("hatch_sess"):
+            pool_store.update(aid, ok=False, checked=True, last_error="重登成功但未拿到 hatch_sess")
+            raise MuseAuthError("重登成功但未拿到 hatch_sess")
 
-    async def _run() -> None:
-        await client.restart(sess, resume=False)
-        data = await client.send_otp(sess, email, row.get("region") or "US")
-        if not data.get("password_login_available"):
-            raise MuseAuthError("该账号当前不开放密码登录（password_login_available=false）")
-        await client.confirm_password(sess, pwd, remember_device=True)
+        working_proxy = {"server": sess.proxy_url} if sess.proxy_url else saved_proxy
+        _drop_protocol_worker_safe(aid)
+        if working_proxy and not (saved_proxy and (saved_proxy.get("username") or saved_proxy.get("password"))):
+            pool_store.update(aid, proxy={"server": sess.proxy_url} if sess.proxy_url else None)
 
-    asyncio.run(_run())
-    cookies = dict(sess.cookies or {})
-    if not cookies.get("hatch_sess"):
-        raise MuseAuthError("重登成功但未拿到 hatch_sess")
-    pool_store.update(aid, cookies=cookies, ok=True, checked=True)
-    return {"ok": True, "cookies": cookies, "relogged": True}
+        if verify_session and getattr(settings, "signup_client", "http").strip().lower() not in ("mock", "fake"):
+            result, working_proxy = _renew_session_with_proxy_fallback(
+                aid,
+                cookies,
+                cookies_exp,
+                proxy=working_proxy,
+                wake_vm=True,
+                require_assigned=False,
+            )
+            reconciled = _reconcile_session_result(
+                aid,
+                result,
+                cookies,
+                cookies_exp,
+                proxy=working_proxy,
+                relogged=True,
+                method=login_method,
+            )
+            _LAST_RELOGIN_OK[aid] = time.monotonic()
+            return reconciled
+
+        pool_store.apply_session_renewal(
+            aid,
+            cookies,
+            cookies_exp,
+            ok=True,
+            assigned=True if getattr(settings, "signup_client", "http").strip().lower() in ("mock", "fake") else None,
+        )
+        _LAST_RELOGIN_OK[aid] = time.monotonic()
+        return {
+            "ok": True,
+            "cookies": cookies,
+            "cookies_exp": cookies_exp,
+            "relogged": True,
+            "method": login_method,
+            "assigned": True,
+            "checkpoint_required": False,
+            "status": "assigned",
+            "message": "",
+        }
+
+
+def relogin_password(aid: str) -> dict[str, Any]:
+    """Backward-compatible wrapper for relogin_account."""
+    return relogin_account(aid, force=True, verify_session=True)
 
 
 def keepalive_account(aid: str) -> dict[str, Any]:
-    """保活：/api/session?vm_state=live 续签；401 时自动密码重登再续签。"""
+    """保活：/api/session?vm_state=live 续签；401 或缺 hatch_sess 时自动重登再续签。"""
     cookies, expires = pool_store.get_cookies(aid)
-    proxy = pool_store.get_proxy(aid)
-    relogged = False
+    acc = pool_store.get(aid) or {"id": aid}
+    proxy = _account_proxy(acc)
     try:
         if not cookies.get("hatch_sess"):
             raise MuseAuthError("missing hatch_sess")
-        result = MuseEngine.renew_session_http(
-            cookies, expires, wake_vm=True, proxy=proxy, require_assigned=False
+        result, used_proxy = _renew_session_with_proxy_fallback(
+            aid,
+            cookies,
+            expires,
+            proxy=proxy,
+            wake_vm=True,
+            require_assigned=False,
         )
-    except MuseAuthError:
-        if not pool_store.get_password(aid):
+        reconciled = _reconcile_session_result(
+            aid, result, cookies, expires, proxy=used_proxy, relogged=False
+        )
+        return _public_session_result(reconciled)
+    except MuseAuthError as auth_exc:
+        if not pool_store.get_login_material(aid).get("can_relogin"):
+            pool_store.update(aid, ok=False, checked=True, last_error=str(auth_exc)[:300])
             raise
-        relogin_password(aid)
-        relogged = True
-        cookies, expires = pool_store.get_cookies(aid)
-        result = MuseEngine.renew_session_http(
-            cookies, expires, wake_vm=True, proxy=proxy, require_assigned=False
-        )
-
-    pool_store.apply_session_renewal(
-        aid,
-        result.get("cookies") or cookies,
-        result.get("cookies_exp") or expires,
-        ok=True,
-        assigned=bool(result.get("assigned")),
-    )
-    try:
-        pool_store.update(aid, assigned=bool(result.get("assigned")))
-    except Exception:
-        pass
-    return {
-        "ok": True,
-        "assigned": bool(result.get("assigned")),
-        "status": result.get("status"),
-        "message": result.get("message") or "",
-        "vm_state": result.get("vm_state"),
-        "refreshed": result.get("refreshed"),
-        "relogged": relogged,
-    }
+        relog = relogin_account(aid, force=True, verify_session=True)
+        return _public_session_result(relog)
 
 
-def quota(aid: str) -> dict[str, Any]:
-    """CDP quota read for one pool account; renew first so Cookie expires stay real."""
+def quota(aid: str, *, auto_relogin: bool = True) -> dict[str, Any]:
+    """Fetch real weekly/topup quota via HTTP Next-Action; falls back to CDP if needed."""
+    from app.muse_engine.quota_http import fetch_quota_with_cookies
+
     cookies, expires = pool_store.get_cookies(aid)
-    if not cookies.get("hatch_sess"):
-        raise MuseGenerationError("missing_hatch_sess")
-    row = pool_store.get(aid) or {}
-    proxy = None
-    if row.get("proxy_json"):
+    acc = pool_store.get(aid) or {"id": aid}
+    proxy = _account_proxy(acc)
+
+    def _fetch_once(cur_cookies: dict[str, str], cur_exp: dict[str, Any], cur_proxy: dict | None):
         try:
-            proxy = json.loads(row["proxy_json"])
-        except json.JSONDecodeError:
-            proxy = None
+            return fetch_quota_with_cookies(cur_cookies, cur_exp, proxy=cur_proxy), cur_proxy
+        except MuseProxyError as first_exc:
+            if "407" in str(first_exc) or (cur_proxy and (cur_proxy.get("username") or cur_proxy.get("password"))):
+                raise
+            fresh_server = _proxy_server_for(aid)
+            cur_server = (cur_proxy or {}).get("server") or ""
+            if not fresh_server or fresh_server == cur_server:
+                raise
+            alt_proxy = {"server": fresh_server}
+            return fetch_quota_with_cookies(cur_cookies, cur_exp, proxy=alt_proxy), alt_proxy
+
     try:
-        renewed = MuseEngine.renew_session_http(
-            cookies, expires, wake_vm=True, proxy=proxy, require_assigned=False
+        if not cookies.get("hatch_sess"):
+            raise MuseAuthError("missing_hatch_sess")
+        try:
+            (q, merged_cookies, merged_exp, changed), used_proxy = _fetch_once(cookies, expires, proxy)
+        except MuseAuthError:
+            if not auto_relogin or not pool_store.get_login_material(aid).get("can_relogin"):
+                raise
+            relog = relogin_account(aid, force=True, verify_session=True)
+            if relog.get("checkpoint_required"):
+                raise MuseCheckpointError(
+                    str(relog.get("error") or relog.get("message") or "账号触发 Meta 安全检查点"),
+                    checkpoint_url=str(relog.get("checkpoint_url") or ""),
+                )
+            if not relog.get("ok"):
+                raise MuseAuthError(str(relog.get("error") or relog.get("message") or "relogin_failed"))
+            cookies = relog.get("cookies") or pool_store.get_cookies(aid)[0]
+            expires = relog.get("cookies_exp") or pool_store.get_cookies(aid)[1]
+            proxy = _account_proxy(pool_store.get(aid) or acc)
+            (q, merged_cookies, merged_exp, changed), used_proxy = _fetch_once(cookies, expires, proxy)
+
+        if used_proxy and not (pool_store.get_proxy(aid) or {}).get("server"):
+            try:
+                pool_store.update(aid, proxy=used_proxy)
+            except Exception:
+                pass
+        pool_store.update(
+            aid,
+            ok=True,
+            checked=True,
+            quota=q,
+            cookies=merged_cookies if changed else None,
+            cookies_exp=merged_exp if changed else None,
         )
-        cookies = renewed.get("cookies") or cookies
-        expires = renewed.get("cookies_exp") or renewed.get("expires") or expires
-        pool_store.apply_session_renewal(
-            aid, cookies, expires, ok=True, assigned=bool(renewed.get("assigned"))
+        return q
+    except MuseCheckpointError as cp_exc:
+        _mark_checkpoint_invalid(
+            aid,
+            checkpoint_url=cp_exc.checkpoint_url,
+            message=str(cp_exc),
+            cookies=cookies,
+            cookies_exp=expires,
         )
-        if not renewed.get("assigned"):
-            raise MuseGenerationError(
-                renewed.get("message") or "登录态有效，但工作区尚未分配（等 VM 供货）"
-            )
-    except MuseAuthError:
-        pool_store.update(aid, ok=False, checked=True)
         raise
-    if not renewed.get("assigned"):
-        # 工作区没分配时页面里没有额度面板，直接给出明确原因，避免照旧报错
-        return {
-            "found": False,
-            "reason": "workspace_not_assigned",
-            "status": renewed.get("status"),
-            "message": "工作区尚未分配（等 VM 供货），暂时读不到额度",
-        }
-    eng = get_engine()
-    return eng.quota(cookies, expires, account_id=aid)
+    except MuseAuthError as exc:
+        pool_store.update(aid, ok=False, checked=True, last_error=str(exc)[:300])
+        raise
+    except MuseProxyError:
+        raise
+    except Exception as http_exc:  # noqa: BLE001
+        if engine_backend() != "protocol":
+            eng = get_engine()
+            if hasattr(eng, "quota"):
+                try:
+                    q = eng.quota(cookies, expires, account_id=aid)
+                    pool_store.update(aid, ok=True, checked=True, quota=q)
+                    return q
+                except Exception:
+                    pass
+        raise MuseGenerationError(str(http_exc)) from http_exc
 
 
 def media_url(name: str, *, base_url: str | None = None) -> str:
@@ -1039,6 +2082,7 @@ def run_generation(
     *,
     reference_images: list[str] | None = None,
     on_progress=None,
+    expected_filename: str | None = None,
 ) -> tuple[dict[str, Any], str]:
     """Run the selected protocol/CDP backend; returns (result_dict, account_id)."""
     engine = get_engine()
@@ -1067,17 +2111,28 @@ def run_generation(
     cfg2 = engine_config()
     max_attempts = max(1, min(int(getattr(cfg2, "acct_rotate_attempts", 5) or 5), 8))
     tried_ids: set[str] = set()
-    for attempt in range(max_attempts):
+    relogged_ids: set[str] = set()
+    pending_retry_acc: dict[str, Any] | None = None
+    for attempt in range(max_attempts + 2):
         at0 = time.time()
         acc_row: dict[str, Any] = {}
         try:
             _log(f"第 {attempt + 1}/{max_attempts} 次尝试")
-            acc = _pick(force_rotate=attempt > 0, exclude_ids=set(tried_ids))
-            tried_ids.add(str(acc["id"]))
+            if pending_retry_acc is not None:
+                acc = pending_retry_acc
+                pending_retry_acc = None
+            else:
+                if len(tried_ids) >= max_attempts:
+                    break
+                acc = _pick(force_rotate=attempt > 0, exclude_ids=set(tried_ids))
+            aid_cur = str(acc["id"])
+            tried_ids.add(aid_cur)
             acc_row = dict(acc)
             label = _acc_label(acc_row)
             _log(f"选中账号 {label or acc_row.get('id')}（{acc_row.get('id')}）")
-            cookies, expires = _renew_if_needed(acc)
+            cookies, expires = _renew_if_needed(
+                acc, allow_relogin=aid_cur not in relogged_ids
+            )
             _log("续签会话（/api/session）")
             acc_fp = None
             raw_fp = acc.get("fingerprint_json") or acc.get("fingerprint")
@@ -1092,12 +2147,19 @@ def run_generation(
                 expect=expect,
                 timeout=int(timeout),
                 expires=expires,
-                account_id=str(acc["id"]),
+                account_id=aid_cur,
                 on_progress=on_progress,
                 reference_images=reference_images or None,
                 on_log=lambda m: _log(m),
                 fingerprint=acc_fp,
-                **({"proxy": _account_proxy(acc)} if engine_backend() == "protocol" else {}),
+                **(
+                    {
+                        "proxy": _account_proxy(acc),
+                        "expected_filename": expected_filename,
+                    }
+                    if engine_backend() == "protocol"
+                    else {}
+                ),
             )
             _log(f"生成完成 · 用时 {time.time() - t0:.1f}s · 文件 {res.get('filename')}")
             attempts.append(
@@ -1115,16 +2177,38 @@ def run_generation(
                     "error": "",
                 }
             )
-            pool_store.note_use(str(acc["id"]))
-            pool_store.reset_408(str(acc["id"]))
+            pool_store.note_use(aid_cur)
+            pool_store.reset_408(aid_cur)
             res["_engine_log"] = log_lines
             res["_engine_attempts"] = attempts
-            return res, str(acc["id"])
+            return res, aid_cur
         except (MuseAuthError, MuseProxyError, MuseGenerationError) as exc:
             if not acc_row and last_err is not None and str(exc) == EMPTY_POOL_MSG:
                 break
             last_err = exc
-            _note_account_failure(str(acc_row.get("id") or ""), exc)
+            aid_fail = str(acc_row.get("id") or "")
+            if isinstance(exc, MuseAuthError) and aid_fail and aid_fail not in relogged_ids:
+                relogged_ids.add(aid_fail)
+                _drop_protocol_worker_safe(aid_fail)
+                try:
+                    _log(f"账号 {aid_fail} 401，尝试自动重登…", "warn")
+                    relog_res = relogin_account(aid_fail, force=True, verify_session=True)
+                    if relog_res.get("ok") and relog_res.get("assigned", True):
+                        pending_retry_acc = pool_store.get_public(aid_fail, include_secrets=True)
+                        tried_ids.discard(aid_fail)
+                        continue
+                    cp_msg = relog_res.get("error") or relog_res.get("message") or "账号工作区不可用"
+                    last_err = (
+                        MuseCheckpointError(cp_msg, checkpoint_url=str(relog_res.get("checkpoint_url") or ""))
+                        if relog_res.get("checkpoint_required")
+                        else MuseGenerationError(cp_msg)
+                    )
+                    continue
+                except Exception as relog_exc:
+                    if isinstance(relog_exc, (MuseAuthError, MuseProxyError, MuseGenerationError)):
+                        last_err = relog_exc
+                    pool_store.update(aid_fail, ok=False, checked=True, last_error=str(relog_exc)[:300])
+            _note_account_failure(aid_fail, exc)
             attempts.append(
                 {
                     "at": int(at0 * 1000),

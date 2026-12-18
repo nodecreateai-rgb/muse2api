@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import datetime as _dt
+import json
 import logging
 import time
 import uuid
 from typing import Any
 
 from app.config import get_settings
+from app.db import get_db
 from app.muse_engine import service as engine
 from app.pool import store as pool_store
 
@@ -18,6 +21,70 @@ _lock = asyncio.Lock()
 _runner: asyncio.Task | None = None
 _sched: asyncio.Task | None = None
 _stop = False
+_SUPPORTED_ACTIONS = ("keepalive", "renew", "relogin", "test", "quota")
+
+
+def _utc_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _parse_ts(raw: Any) -> float | None:
+    if not raw:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    try:
+        if s.endswith("Z"):
+            return _dt.datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+        dt = _dt.datetime.strptime(s[:19].replace("T", " "), "%Y-%m-%d %H:%M:%S")
+        return dt.replace(tzinfo=_dt.timezone.utc).timestamp()
+    except Exception:
+        return None
+
+
+def _db_upsert_job(job: dict[str, Any]) -> None:
+    try:
+        now = _utc_iso()
+        finished = now if job.get("status") in ("done", "error", "stopped") else None
+        done = int(job.get("ok") or 0) + int(job.get("fail") or 0)
+        with get_db() as conn:
+            conn.execute(
+                """INSERT INTO keepalive_jobs(
+                    id, action, scope, account_ids, status, total, done,
+                    ok_count, fail_count, stop_requested, message,
+                    created_at, updated_at, finished_at
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(id) DO UPDATE SET
+                    status=excluded.status,
+                    total=excluded.total,
+                    done=excluded.done,
+                    ok_count=excluded.ok_count,
+                    fail_count=excluded.fail_count,
+                    stop_requested=excluded.stop_requested,
+                    message=excluded.message,
+                    updated_at=excluded.updated_at,
+                    finished_at=COALESCE(excluded.finished_at, keepalive_jobs.finished_at)
+                """,
+                (
+                    job["id"],
+                    job.get("action") or "keepalive",
+                    job.get("scope") or "all",
+                    json.dumps(job.get("account_ids") or []),
+                    job.get("status") or "queued",
+                    int(job.get("total") or 0),
+                    done,
+                    int(job.get("ok") or 0),
+                    int(job.get("fail") or 0),
+                    1 if _stop else 0,
+                    str(job.get("message") or ""),
+                    now,
+                    now,
+                    finished,
+                ),
+            )
+    except Exception:
+        pass
 
 
 def request_stop() -> dict[str, Any]:
@@ -27,17 +94,51 @@ def request_stop() -> dict[str, Any]:
     for job in _jobs.values():
         if job.get("status") == "running":
             job["status"] = "stopping"
+            _db_upsert_job(job)
     return {"ok": True, "stopping": True}
 
 
 def get_job(job_id: str) -> dict[str, Any] | None:
     j = _jobs.get(job_id)
-    return dict(j) if j else None
+    if j:
+        return dict(j)
+    try:
+        with get_db() as conn:
+            row = conn.execute(
+                "SELECT * FROM keepalive_jobs WHERE id=?", (job_id,)
+            ).fetchone()
+        if row:
+            d = dict(row)
+            d["ok"] = d.get("ok_count", 0)
+            d["fail"] = d.get("fail_count", 0)
+            return d
+    except Exception:
+        pass
+    return None
 
 
 def list_logs(job_id: str, limit: int = 200) -> list[dict[str, Any]]:
-    rows = _logs.get(job_id) or []
-    return list(rows[-limit:])
+    rows = _logs.get(job_id)
+    if rows:
+        return list(rows[-limit:])
+    try:
+        with get_db() as conn:
+            db_rows = conn.execute(
+                "SELECT account_id, level, message, created_at FROM keepalive_logs "
+                "WHERE job_id=? ORDER BY id DESC LIMIT ?",
+                (job_id, limit),
+            ).fetchall()
+        return [
+            {
+                "ts": int(_parse_ts(r["created_at"]) or 0),
+                "level": r["level"],
+                "message": r["message"],
+                "account_id": r["account_id"],
+            }
+            for r in reversed(db_rows)
+        ]
+    except Exception:
+        return []
 
 
 def _append(job_id: str, level: str, message: str, **extra: Any) -> None:
@@ -46,6 +147,16 @@ def _append(job_id: str, level: str, message: str, **extra: Any) -> None:
     job = _jobs.get(job_id)
     if job is not None:
         job["updated_at"] = int(time.time())
+        job["message"] = message[:240]
+    try:
+        with get_db() as conn:
+            conn.execute(
+                "INSERT INTO keepalive_logs(job_id, account_id, level, message, created_at) "
+                "VALUES (?,?,?,?,?)",
+                (job_id, extra.get("account_id"), level, str(message)[:500], _utc_iso()),
+            )
+    except Exception:
+        pass
 
 
 async def start_job(
@@ -55,7 +166,7 @@ async def start_job(
     account_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     action = (action or "keepalive").strip().lower()
-    if action not in ("keepalive", "renew", "quota"):
+    if action not in _SUPPORTED_ACTIONS:
         raise ValueError(f"unsupported action: {action}")
     async with _lock:
         for j in _jobs.values():
@@ -72,12 +183,14 @@ async def start_job(
             "ok": 0,
             "fail": 0,
             "total": 0,
+            "message": "",
             "created_at": now,
             "updated_at": now,
             "backend": "local",
         }
         _jobs[jid] = job
         _logs[jid] = []
+        _db_upsert_job(job)
         global _runner
         _runner = asyncio.create_task(_run(jid))
         return dict(job)
@@ -104,24 +217,28 @@ async def _run(job_id: str) -> None:
     _stop = False
     job = _jobs[job_id]
     job["status"] = "running"
+    _db_upsert_job(job)
     try:
         action = job["action"]
         ids = _targets(job.get("scope") or "all", job.get("account_ids") or [])
         job["total"] = len(ids)
         _append(job_id, "info", f"local {action}: {len(ids)} account(s)")
+        _db_upsert_job(job)
         for aid in ids:
             if _stop:
                 job["status"] = "stopped"
                 _append(job_id, "warn", "已停止")
+                _db_upsert_job(job)
                 return
             try:
                 result = await asyncio.to_thread(_run_one_local, action, aid)
                 if result.get("ok"):
                     job["ok"] = int(job.get("ok") or 0) + 1
+                    suffix = " (relogged)" if result.get("relogged") else ""
                     _append(
                         job_id,
                         "ok",
-                        f"{aid}: ok",
+                        f"{aid}: ok{suffix}",
                         account_id=aid,
                         detail=result,
                     )
@@ -137,6 +254,7 @@ async def _run(job_id: str) -> None:
             except Exception as exc:  # noqa: BLE001
                 job["fail"] = int(job.get("fail") or 0) + 1
                 _append(job_id, "error", f"{aid}: {exc}", account_id=aid)
+            _db_upsert_job(job)
             await asyncio.sleep(0.05)
         job["status"] = "done"
         _append(
@@ -149,25 +267,59 @@ async def _run(job_id: str) -> None:
         _append(job_id, "error", f"job failed: {exc}")
     finally:
         job["updated_at"] = int(time.time())
+        _db_upsert_job(job)
 
 
 def _run_one_local(action: str, aid: str) -> dict[str, Any]:
-    """session renew + optional vm wake; write real Cookie expires only."""
+    """session renew / relogin / test / quota; write real Cookie expires only."""
     if action == "quota":
         try:
             q = engine.quota(aid)
             credits = None
             if isinstance(q, dict):
                 credits = q.get("credits")
+                if credits is None:
+                    credits = q.get("weekly_used_pct")
                 if credits is None and isinstance(q.get("data"), dict):
                     credits = q["data"].get("credits")
-            pool_store.update(aid, ok=True, checked=True, credits=credits)
-            return {"ok": True, "credits": credits, "quota": q}
+            ok = bool(isinstance(q, dict) and (q.get("found") or credits is not None))
+            return {"ok": ok, "credits": credits, "quota": q}
         except Exception as exc:  # noqa: BLE001
-            pool_store.update(aid, ok=False, checked=True)
-            return {"ok": False, "error": str(exc)}
+            return {"ok": False, "error": str(exc)[:300]}
 
-    # keepalive / renew → /api/session?vm_state=live（401 自动密码重登）
+    if action == "test":
+        try:
+            result = engine.test_account_session(aid)
+            row = pool_store.get(aid) or {}
+            return {
+                "ok": bool(result.get("ok")),
+                "status": result.get("status"),
+                "vm_state": result.get("vm_state"),
+                "relogged": bool(result.get("relogged")),
+                "error": result.get("error") or "",
+                "expires_at": row.get("expires_at"),
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)[:300]}
+
+    if action == "relogin":
+        try:
+            result = engine.relogin_account(aid, force=True, verify_session=True)
+            row = pool_store.get(aid) or {}
+            return {
+                "ok": bool(result.get("ok")),
+                "status": result.get("status"),
+                "vm_state": result.get("vm_state"),
+                "relogged": bool(result.get("relogged", True)),
+                "method": result.get("method") or "",
+                "checkpoint_required": bool(result.get("checkpoint_required")),
+                "error": result.get("error") or result.get("message") or "",
+                "expires_at": row.get("expires_at"),
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "error": str(exc)[:300]}
+
+    # keepalive / renew → /api/session?vm_state=live（401 自动密码/OTP 重登）
     try:
         result = engine.keepalive_account(aid)
     except Exception as exc:  # noqa: BLE001
@@ -179,66 +331,110 @@ def _run_one_local(action: str, aid: str) -> dict[str, Any]:
         "vm_state": result.get("vm_state"),
         "refreshed": result.get("refreshed"),
         "relogged": result.get("relogged"),
+        "checkpoint_required": bool(result.get("checkpoint_required")),
+        "error": result.get("error") or result.get("message") or "",
         "expires_at": row.get("expires_at"),
     }
 
 
-def expiring_ids(within_sec: int = 12 * 3600) -> list[str]:
-    """只在 expires_at 进入提前 12 小时窗口时才续签，节省代理。
+def expiring_ids(
+    within_sec: int = 12 * 3600, relogin_cooldown_sec: int | None = None
+) -> list[str]:
+    """返回需要保活或自动重登的启用账号 ID。
 
-    expires_at 未知（没有真实 Set-Cookie 记录）的账号，用 last_keepalive
-    兜底：超过 12 小时没续过就查一次，避免漏掉。
+    1. 正常/未检测账号（ok != False）：expires_at 距今 <= within_sec，或超过 within_sec 未保活。
+    2. 失效账号（ok == False）：若具备重登凭据（密码或邮箱物料），且距离上次 checked_at 超过冷却时间，
+       也纳入自动重登恢复队列。
     """
-    import datetime as _dt
-
     now = int(time.time())
+    if relogin_cooldown_sec is None:
+        try:
+            relogin_cooldown_sec = int(
+                getattr(get_settings(), "proxy_relogin_retry_cooldown_sec", 6 * 3600) or 6 * 3600
+            )
+        except Exception:
+            relogin_cooldown_sec = 6 * 3600
     out: list[str] = []
     for r in pool_store.list_public(status="all"):
         if not r.get("enabled"):
             continue
+        aid = str(r["id"])
+        if r.get("ok") is False:
+            err_l = str(r.get("last_error") or "").lower()
+            if r.get("checkpoint_required") or "checkpoint" in err_l:
+                continue
+            if not r.get("can_relogin"):
+                continue
+            checked_ts = _parse_ts(r.get("checked_at"))
+            if checked_ts is None or (now - checked_ts) >= relogin_cooldown_sec:
+                out.append(aid)
+            continue
+
         exp = r.get("expires_at")
         if exp:
             try:
                 if int(exp) - now <= within_sec:
-                    out.append(str(r["id"]))
-                continue
+                    out.append(aid)
+                    continue
             except (TypeError, ValueError):
                 pass
-        lk = str(r.get("last_keepalive") or "")
-        stale = True
-        if lk:
-            try:
-                ts = _dt.datetime.strptime(lk[:19], "%Y-%m-%d %H:%M:%S")
-                stale = (time.time() - ts.replace(tzinfo=_dt.timezone.utc).timestamp()) > within_sec
-            except Exception:
-                stale = True
-        if stale:
-            out.append(str(r["id"]))
+        lk_ts = _parse_ts(r.get("last_keepalive") or r.get("last_keepalive_at"))
+        if lk_ts is None or (now - lk_ts) > within_sec:
+            out.append(aid)
     return out
 
 
+async def _run_scheduled_once() -> dict[str, Any] | None:
+    settings = get_settings()
+    if not settings.proxy_scheduled_keepalive:
+        return None
+    cooldown = int(getattr(settings, "proxy_relogin_retry_cooldown_sec", 6 * 3600) or 6 * 3600)
+    ids = expiring_ids(12 * 3600, relogin_cooldown_sec=cooldown)
+    if not ids:
+        return None
+    _log.info("scheduled keepalive/relogin triggered for %d account(s)", len(ids))
+    return await start_job("keepalive", account_ids=ids)
+
+
 async def scheduled_loop() -> None:
-    """每 10 分钟检查一次；只有 hatch_vml 到期前 12 小时才续签（PROXY_SCHEDULED_KEEPALIVE 开启时）。"""
+    """定时保活循环：启动后短暂延迟先检查一次，之后按间隔检查续期/自动重登。"""
+    await asyncio.sleep(25)
     while True:
-        await asyncio.sleep(10 * 60)
         try:
-            settings = get_settings()
-            if not settings.proxy_scheduled_keepalive:
-                continue
-            ids = expiring_ids(12 * 3600)
-            if not ids:
-                continue
-            await start_job("keepalive", account_ids=ids)
+            await _run_scheduled_once()
         except RuntimeError:
             pass
         except Exception:  # noqa: BLE001
-            pass
+            _log.exception("scheduled keepalive tick failed")
+        try:
+            interval = max(
+                60, int(getattr(get_settings(), "proxy_keepalive_interval_sec", 600) or 600)
+            )
+        except Exception:
+            interval = 600
+        await asyncio.sleep(interval)
 
 
 _assign_task: asyncio.Task | None = None
 _assign_loop: asyncio.Task | None = None
+_prewarm_loop: asyncio.Task | None = None
 _assign_lock = asyncio.Lock()
 _log = logging.getLogger("muse-proxy.keepalive")
+
+
+async def _prewarm_forever() -> None:
+    """Keep protocol Noise WebSocket connections pre-warmed for instant streaming."""
+    import sys
+
+    if "unittest" in sys.modules:
+        return
+    await asyncio.sleep(2.0)
+    while True:
+        try:
+            await asyncio.to_thread(engine.prewarm_protocol_pool)
+        except Exception:  # noqa: BLE001
+            _log.debug("protocol prewarm tick failed", exc_info=True)
+        await asyncio.sleep(45.0)
 
 
 async def assign_pending_once(cooldown_sec: int = 90) -> int:
@@ -289,11 +485,13 @@ async def _assign_forever() -> None:
 
 
 def ensure_scheduler() -> None:
-    global _sched, _assign_loop
+    global _sched, _assign_loop, _prewarm_loop
     if _sched is None or _sched.done():
         _sched = asyncio.create_task(scheduled_loop())
     if _assign_loop is None or _assign_loop.done():
         _assign_loop = asyncio.create_task(_assign_forever())
+    if _prewarm_loop is None or _prewarm_loop.done():
+        _prewarm_loop = asyncio.create_task(_prewarm_forever())
 
 def latest_job() -> dict[str, Any] | None:
     """Most recent keepalive job row (UI progress helper)."""

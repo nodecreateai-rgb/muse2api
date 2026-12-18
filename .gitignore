@@ -1,11 +1,12 @@
 # runtime data & secrets
-data/
+/data/
 .env
 .tmp/
 logs/
 *.db
 *.db-wal
 *.db-shm
+*.bak
 
 # python
 .venv/

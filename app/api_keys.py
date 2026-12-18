@@ -36,18 +36,25 @@ def _today() -> str:
     return datetime.now(TZ).date().isoformat()
 
 
-def _parse_models_allow(raw: str | None) -> list[str] | None:
-    if raw is None or str(raw).strip() == "":
+def _parse_models_allow(raw: Any) -> list[str] | None:
+    if raw is None or raw == "":
         return None  # allow all
+    if isinstance(raw, (list, tuple)):
+        items = [str(x).strip() for x in raw if str(x).strip()]
+        return items or None
     s = str(raw).strip()
+    if not s:
+        return None
     if s.startswith("["):
         try:
             data = json.loads(s)
             if isinstance(data, list):
-                return [str(x).strip() for x in data if str(x).strip()]
+                items = [str(x).strip() for x in data if str(x).strip()]
+                return items or None
         except Exception:
             pass
-    return [p.strip() for p in s.split(",") if p.strip()]
+    items = [p.strip() for p in s.split(",") if p.strip()]
+    return items or None
 
 
 def models_allow_to_store(value: Any) -> str | None:
@@ -234,6 +241,17 @@ def lookup_by_token(token: str) -> dict[str, Any] | None:
     return _ensure_daily(dict(row))
 
 
+def _model_is_allowed(allow: list[str] | None, model: str | None) -> bool:
+    if allow is None or not model:
+        return True
+    if model in allow:
+        return True
+    from app.muse_engine.model_aliases import resolve_model_known
+
+    canonical = resolve_model_known(model)
+    return bool(canonical and canonical in allow)
+
+
 def assert_key_usable(row: dict[str, Any], *, model: str | None = None) -> None:
     """Raise openai-shaped errors via callers — return reason codes here as ValueError with code."""
     from app.auth_api import openai_http_error
@@ -272,21 +290,17 @@ def assert_key_usable(row: dict[str, Any], *, model: str | None = None) -> None:
             )
 
     allow = _parse_models_allow(row.get("models_allow"))
-    if allow is not None and model:
-        if model not in allow:
-            raise openai_http_error(
-                403,
-                f"Model '{model}' not allowed for this key",
-                code="model_not_allowed",
-            )
-
+    if not _model_is_allowed(allow, model):
+        raise openai_http_error(
+            403,
+            f"Model '{model}' not allowed for this key",
+            code="model_not_allowed",
+        )
 
 
 def check_model_allowed(row: dict[str, Any], model: str | None) -> None:
     allow = _parse_models_allow(row.get("models_allow"))
-    if allow is None or not model:
-        return
-    if model not in allow:
+    if not _model_is_allowed(allow, model):
         from app.auth_api import openai_http_error
 
         raise openai_http_error(

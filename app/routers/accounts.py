@@ -194,7 +194,7 @@ async def import_accounts(body: ImportBody, request: Request):
 
 class BatchBody(BaseModel):
     ids: list[str] = Field(default_factory=list)
-    action: Literal["enable", "disable", "delete", "check", "reset", "credits"] = "enable"
+    action: Literal["enable", "disable", "delete", "check", "reset", "credits", "relogin", "keepalive"] = "enable"
     all: bool = False
 
 
@@ -205,11 +205,16 @@ async def batch_accounts(body: BatchBody, request: Request):
     if body.all and not ids:
         ids = [str(a["id"]) for a in pool_store.list_raw() if a.get("id")]
     if not ids:
-        return {"ok": True, "affected": 0, "valid": 0, "invalid": 0, "failed": 0}
+        return {"ok": True, "affected": 0, "valid": 0, "invalid": 0, "failed": 0, "relogged": 0}
 
-    from app.muse_engine.service import test_account_session
+    from app.muse_engine.service import (
+        keepalive_account,
+        quota as engine_quota,
+        relogin_account,
+        test_account_session,
+    )
 
-    affected = valid = invalid = failed = 0
+    affected = valid = invalid = failed = relogged = 0
     for aid in ids:
         try:
             if body.action == "enable":
@@ -222,14 +227,36 @@ async def batch_accounts(body: BatchBody, request: Request):
                 pool_store.delete(aid)
                 affected += 1
             elif body.action == "credits":
-                # quota panel via CDP is P3; mark checked only
+                q = await asyncio.to_thread(engine_quota, aid)
                 affected += 1
-                invalid += 1
+                if isinstance(q, dict) and q.get("found"):
+                    valid += 1
+                else:
+                    invalid += 1
             elif body.action in ("check", "reset"):
-                r = test_account_session(aid)
+                r = await asyncio.to_thread(test_account_session, aid)
                 affected += 1
                 if r.get("ok"):
                     valid += 1
+                    if r.get("relogged"):
+                        relogged += 1
+                else:
+                    invalid += 1
+            elif body.action == "keepalive":
+                r = await asyncio.to_thread(keepalive_account, aid)
+                affected += 1
+                if r.get("ok"):
+                    valid += 1
+                    if r.get("relogged"):
+                        relogged += 1
+                else:
+                    invalid += 1
+            elif body.action == "relogin":
+                r = await asyncio.to_thread(relogin_account, aid, force=True, verify_session=True)
+                affected += 1
+                if r.get("ok"):
+                    valid += 1
+                    relogged += 1
                 else:
                     invalid += 1
         except Exception:  # noqa: BLE001
@@ -240,6 +267,7 @@ async def batch_accounts(body: BatchBody, request: Request):
         "valid": valid,
         "invalid": invalid,
         "failed": failed,
+        "relogged": relogged,
         "action": body.action,
     }
 
@@ -251,6 +279,12 @@ async def get_account(aid: str, request: Request):
     if not item:
         raise HTTPException(status_code=404, detail={"error": "not_found"})
     item = _enrich_fp(item)
+    mat = pool_store.get_login_material(aid)
+    if not item.get("password") and mat.get("password"):
+        item["password"] = mat["password"]
+        item["has_password"] = True
+    item["can_relogin"] = bool(mat.get("can_relogin"))
+    item["mail_ready"] = bool(mat.get("mail_ready"))
     item["has_cookies"] = bool(item.get("cookie_count"))
     item["cookie"] = ""  # paste to replace; no echo
     item["account"] = item.get("email") or item.get("account") or item.get("label")
@@ -338,12 +372,41 @@ async def delete_one(aid: str, request: Request):
     return {"ok": True, "deleted": aid}
 
 
+@router.post("/quota")
+async def refresh_all_quotas(request: Request):
+    """Refresh HTTP usage quota across all enabled accounts (skipping checkpointed accounts)."""
+    require_admin(request)
+    from app.muse_engine.service import quota as engine_quota
+
+    rows = [
+        r
+        for r in pool_store.list_raw()
+        if r.get("enabled", 1) and "checkpoint" not in str(r.get("last_error") or "").lower()
+    ]
+    results: list[dict[str, Any]] = []
+    refreshed = 0
+    failed = 0
+    for row in rows:
+        aid = str(row["id"])
+        try:
+            q = await asyncio.to_thread(engine_quota, aid)
+            ok = bool(isinstance(q, dict) and q.get("found"))
+            if ok:
+                refreshed += 1
+            else:
+                failed += 1
+            results.append({"id": aid, "ok": ok, "quota": q})
+        except Exception as exc:  # noqa: BLE001
+            failed += 1
+            results.append({"id": aid, "ok": False, "error": str(exc)[:200]})
+    return {"ok": True, "refreshed": refreshed, "failed": failed, "results": results}
+
+
 @router.post("/{aid}/quota")
 async def account_quota(aid: str, request: Request):
     require_admin(request)
     if not pool_store.get(aid):
         raise HTTPException(status_code=404, detail={"error": "not_found"})
-    # 实时读取：走 CDP 引擎打开 Muse 设置面板解析用量
     pub = pool_store.get_public(aid) or {}
     cached = pub.get("quota")
     try:
@@ -352,26 +415,28 @@ async def account_quota(aid: str, request: Request):
         q = await asyncio.to_thread(engine_quota, aid)
     except Exception as exc:  # noqa: BLE001
         msg = str(exc)[:300] or type(exc).__name__
+        cached_found = bool(isinstance(cached, dict) and cached.get("found"))
         return {
             "ok": True,
             "id": aid,
-            "found": bool(cached),
+            "found": cached_found,
+            "plan": cached.get("plan") if isinstance(cached, dict) else None,
+            "weekly_used_pct": cached.get("weekly_used_pct") if isinstance(cached, dict) else None,
             "quota": cached,
             "cached": True,
             "error": msg,
-            "message": ("实时额度读取失败，返回缓存：" if cached else "额度读取失败：") + msg,
+            "message": ("实时额度读取失败，返回缓存：" if cached_found else "额度读取失败：") + msg,
         }
-    try:
-        pool_store.update(aid, quota=q, checked=True)
-    except Exception:  # noqa: BLE001
-        pass
+    found = bool(isinstance(q, dict) and q.get("found"))
     return {
         "ok": True,
         "id": aid,
-        "found": bool(q),
+        "found": found,
+        "plan": q.get("plan") if isinstance(q, dict) else None,
+        "weekly_used_pct": q.get("weekly_used_pct") if isinstance(q, dict) else None,
         "quota": q,
         "cached": False,
-        "message": "" if q else "额度面板未读到有效用量",
+        "message": "" if found else "未读到有效用量",
     }
 
 
@@ -382,8 +447,34 @@ async def check_account(aid: str, request: Request):
         raise HTTPException(status_code=404, detail={"error": "not_found"})
     from app.muse_engine.service import test_account_session
 
-    result = test_account_session(aid)
-    return {"ok": bool(result.get("ok")), **result}
+    result = await asyncio.to_thread(test_account_session, aid)
+    out = {
+        k: v
+        for k, v in result.items()
+        if k not in ("cookies", "cookies_exp", "session")
+    }
+    return {"ok": bool(out.get("ok")), **out}
+
+
+@router.post("/{aid}/relogin")
+async def relogin_one(aid: str, request: Request):
+    require_admin(request)
+    if not pool_store.get(aid):
+        raise HTTPException(status_code=404, detail={"error": "not_found"})
+    from app.muse_engine.service import relogin_account
+
+    try:
+        result = await asyncio.to_thread(
+            relogin_account, aid, force=True, verify_session=True
+        )
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": str(exc)[:300]}
+    out = {
+        k: v
+        for k, v in result.items()
+        if k not in ("cookies", "cookies_exp", "session")
+    }
+    return {"ok": bool(result.get("ok")), **out}
 
 
 @router.post("/{aid}/cookies")

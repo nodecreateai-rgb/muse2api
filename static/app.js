@@ -249,11 +249,16 @@ function expiryBadge(a) {
 function quotaBadge(a) {
   const q = a && a.quota;
   if (!q || !q.found) return '<span class="chip c-disabled" title="点操作「额度」查询">未查</span>';
-  const pct = q.weekly_used_pct != null ? q.weekly_used_pct : null;
-  const cls = pct == null ? 'c-busy' : pct < 50 ? 'c-ok' : pct < 80 ? 'c-cooling' : 'c-invalid';
+  const pct = q.weekly_used_pct != null ? q.weekly_used_pct : (q.weekly_pct != null ? q.weekly_pct : null);
+  const extraPct = q.extra_used_pct != null ? q.extra_used_pct : (q.extra_pct != null ? q.extra_pct : null);
+  const hasBonus = (extraPct != null && extraPct < 100) || (q.topup_balance != null && Number(q.topup_balance) > 0);
+  const exhausted = !!q.exhausted || (pct != null && Number(pct) >= 100 && !hasBonus);
+  const cls = exhausted ? 'c-no_quota' : (pct == null ? 'c-busy' : pct < 50 ? 'c-ok' : pct < 80 ? 'c-cooling' : 'c-invalid');
   const plan = String(q.plan || '').replace(/\s*plan\s*$/i, '') || '—';
+  const extraTxt = q.extra_left || q.extra_remaining || (extraPct != null ? `额外 ${extraPct}%` : '');
   const main = pct != null ? `${plan} · 已用 ${pct}%` : plan;
-  return `<span class="chip ${cls}" title="${esc((q.plan || '') + (pct != null ? ' 周用量 ' + pct + '%' : ''))}">${esc(main)}</span>`;
+  const tipParts = [q.plan || '', pct != null ? `周用量 ${pct}%` : '', q.weekly_reset || '', extraTxt ? `额外额度: ${extraTxt}` : ''].filter(Boolean);
+  return `<span class="chip ${cls}" title="${esc(tipParts.join(' · '))}">${esc(main)}</span>`;
 }
 function normSub(a) {
   if (!a) return a;
@@ -530,23 +535,34 @@ async function pageOverview() {
 /* ---------- generate ---------- */
 let MODELS = null;
 const isVideoUrl = (u, j) => (j && j.kind === 'video') || /\.(mp4|webm|mov)(\?|$)/i.test(u || '');
+const isAudioUrl = (u, j) => (j && j.kind === 'audio') || /\.(mp3|wav|opus|flac|aac|ogg|m4a)(\?|$)/i.test(u || '');
+
+function refKindOfFile(file) {
+  const t = String(file && file.type || '').toLowerCase();
+  const n = String(file && file.name || '').toLowerCase();
+  if (t.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp|avif|heic|heif)$/i.test(n)) return 'image';
+  if (t.startsWith('video/') || /\.(mp4|mov|webm|m4v|3gp|mkv|avi)$/i.test(n)) return 'video';
+  if (t.startsWith('audio/') || /\.(mp3|wav|m4a|ogg|flac|aac|opus)$/i.test(n)) return 'audio';
+  return null;
+}
 
 // shrink big reference photos in the browser (keeps request small and fast)
 function fileToRef(file) {
+  const kind = refKindOfFile(file) || 'image';
   return new Promise((resolve, reject) => {
     const fr = new FileReader();
     fr.onerror = () => reject(new Error('读取失败'));
     fr.onload = () => {
       const data = fr.result;
-      if (file.size <= 5 * 1024 * 1024) return resolve({ name: file.name, data });
+      if (kind !== 'image' || file.size <= 5 * 1024 * 1024) return resolve({ name: file.name, data, kind });
       const img = new Image();
-      img.onerror = () => resolve({ name: file.name, data });
+      img.onerror = () => resolve({ name: file.name, data, kind });
       img.onload = () => {
         const k = Math.min(1, 3072 / Math.max(img.width, img.height));
         const c = document.createElement('canvas');
         c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
         c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-        resolve({ name: file.name, data: c.toDataURL('image/jpeg', 0.92) });
+        resolve({ name: file.name, data: c.toDataURL('image/jpeg', 0.92), kind });
       };
       img.src = data;
     };
@@ -556,16 +572,22 @@ function fileToRef(file) {
 
 async function pageGenerate() {
   const FALLBACK_MODELS = [
-    { id: 'muse-image', name: 'Muse Image', label: 'Muse Image', group: 'image', refImages: 4, resolutions: ['1K','2K'], aspects: ['1:1','3:4','4:3','9:16','16:9'], duration: 0, pointsRes: [], sizes: {}, qualities: [], autoAspect: false },
-    { id: 'muse-video', name: 'Muse Video', label: 'Muse Video', group: 'video', refImages: 1, resolutions: ['720p','1080p'], aspects: ['1:1','9:16','16:9'], duration: 10, pointsRes: [], sizes: {}, qualities: [], autoAspect: false },
+    { id: 'muse-image-2.0', name: 'Muse Image 2.0', label: 'Muse Image 2.0', group: 'image', refImages: 10, resolutions: ['1K','2K','4K'], aspects: ['1:1','3:4','4:3','9:16','16:9','21:9'], duration: 0, pointsRes: [], sizes: {}, qualities: ['low','medium','high'], autoAspect: true },
+    { id: 'muse-image', name: 'Muse Image', label: 'Muse Image', group: 'image', refImages: 10, resolutions: ['1K','2K','4K'], aspects: ['1:1','3:4','4:3','9:16','16:9','21:9'], duration: 0, pointsRes: [], sizes: {}, qualities: ['low','medium','high'], autoAspect: true },
+    { id: 'muse-video-2.0', name: 'Muse Video 2.0', label: 'Muse Video 2.0 (4-30s)', group: 'video', refImages: 10, resolutions: ['720p','1080p'], aspects: ['21:9','16:9','4:3','1:1','3:4','9:16'], duration: 30, pointsRes: [], sizes: {}, qualities: [], autoAspect: false },
+    { id: 'muse-video', name: 'Muse Video', label: 'Muse Video', group: 'video', refImages: 10, resolutions: ['720p','1080p'], aspects: ['21:9','16:9','4:3','1:1','3:4','9:16'], duration: 30, pointsRes: [], sizes: {}, qualities: [], autoAspect: false },
+    { id: 'muse-tts', name: 'Muse TTS', label: 'Muse TTS', group: 'audio', refImages: 0, resolutions: [], aspects: [], duration: 0, pointsRes: [], sizes: {}, qualities: [], autoAspect: false },
   ];
   function normModel(m) {
     const id = (m && (m.id || m.name)) || 'model';
     const lid = String(id).toLowerCase();
-    let group = 'image', refImages = 4, resolutions = ['1K','2K'], aspects = ['1:1','3:4','4:3','9:16','16:9'], duration = 0;
-    if (/video|vid|veo|seedance|omni/.test(lid)) { group = 'video'; refImages = 1; resolutions = ['720p','1080p']; aspects = ['1:1','9:16','16:9']; duration = 10; }
-    else if (/chat|spark|gpt|claude|llm|text/.test(lid) && !/image|img|vision/.test(lid)) { group = 'chat'; refImages = 0; }
-    const label = (m && (m.label || m.name)) || id;
+    let group = 'image', refImages = 10, resolutions = ['1K','2K','4K'], aspects = ['1:1','3:4','4:3','9:16','16:9','21:9'], duration = 0, qualities = ['low','medium','high'], autoAspect = true;
+    if (/video|vid|veo|sora|kling|runway|seedance|omni/.test(lid)) { group = 'video'; refImages = 10; resolutions = ['720p','1080p']; aspects = ['21:9','16:9','4:3','1:1','3:4','9:16']; duration = 30; qualities = []; autoAspect = false; }
+    else if (/tts|speech|audio/.test(lid) && !/video/.test(lid)) { group = 'audio'; refImages = 0; resolutions = []; aspects = []; duration = 0; qualities = []; autoAspect = false; }
+    else if (/chat|spark|gpt|claude|deepseek|qwen|gemini|llm|text/.test(lid) && !/image|img|vision/.test(lid)) { group = 'chat'; refImages = 0; qualities = []; }
+    let label = (m && (m.label || m.name)) || id;
+    if (id === 'muse-image-2.0') label = 'Muse Image 2.0';
+    else if (id === 'muse-video-2.0') label = 'Muse Video 2.0 (4-30s)';
     return {
       id, name: label, label, group,
       refImages: (m && m.refImages != null) ? m.refImages : refImages,
@@ -574,22 +596,26 @@ async function pageGenerate() {
       duration: (m && m.duration) || duration,
       pointsRes: Array.isArray(m && m.pointsRes) ? m.pointsRes : [],
       sizes: (m && m.sizes && typeof m.sizes === 'object') ? m.sizes : {},
-      qualities: Array.isArray(m && m.qualities) ? m.qualities : [],
-      autoAspect: !!(m && m.autoAspect),
+      qualities: Array.isArray(m && m.qualities) ? m.qualities : qualities,
+      autoAspect: (m && m.autoAspect != null) ? !!m.autoAspect : autoAspect,
     };
   }
   try {
     const md = await api('/api/generate/models', { soft: true });
     const data = (md && (md.data || md.models || md.items)) || [];
-    MODELS = data.map(normModel).filter(m => m.group === 'image' || m.group === 'video');
-    if (!MODELS.length) MODELS = FALLBACK_MODELS.slice();
+    MODELS = data.filter(m => !m.alias_for).map(normModel).filter(m => m.group === 'image' || m.group === 'video' || m.group === 'audio');
+    for (const fb of FALLBACK_MODELS) {
+      if (!MODELS.some(m => m.id === fb.id)) MODELS.push(fb);
+    }
+    const order = { 'muse-image-2.0': 0, 'muse-image': 1, 'muse-video-2.0': 2, 'muse-video': 3, 'muse-tts': 4 };
+    MODELS.sort((a, b) => (order[a.id] ?? 9) - (order[b.id] ?? 9));
   } catch (_) { MODELS = FALLBACK_MODELS.slice(); }
   const REFS = [];
   const byId = (id) => MODELS.find(m => m.id === id);
-  // mode -> [label, group, needs reference image]
-  const MODES = { t2i: ['文生图', 'image', false], i2i: ['图生图', 'image', true], t2v: ['文生视频', 'video', false], i2v: ['图生视频', 'video', true] };
+  // mode -> [label, group, needs reference media]
+  const MODES = { t2i: ['文生图', 'image', false], i2i: ['图生图', 'image', true], t2v: ['文生视频', 'video', false], i2v: ['图生视频', 'video', true], tts: ['语音合成', 'audio', false] };
   const saved = JSON.parse(localStorage.getItem('gen_sel') || '{}');
-  const S = { mode: MODES[saved.mode] ? saved.mode : 't2i', model: saved.model, res: saved.res, asp: saved.asp, custom: !!saved.custom, cw: saved.cw || 1024, ch: saved.ch || 1024, q: saved.q || 'medium' };
+  const S = { mode: MODES[saved.mode] ? saved.mode : 't2i', model: saved.model, res: saved.res, asp: saved.asp, custom: !!saved.custom, cw: saved.cw || 1024, ch: saved.ch || 1024, q: saved.q || 'medium', vmode: saved.vmode || '', vaudio: saved.vaudio || '' };
   const modelsFor = (mode) => { const [, grp, need] = MODES[mode]; return MODELS.filter(m => m.group === grp && (!need || m.refImages > 0)); };
   const cur = () => byId(S.model);
   const canCustom = (m) => m.id.startsWith('gpt-image');
@@ -599,38 +625,60 @@ async function pageGenerate() {
     <div class="card genform">
       <div class="mtabs" id="mtabs">${Object.entries(MODES).map(([k, v]) => `<button data-m="${k}">${v[0]}</button>`).join('')}</div>
 
-      <label class="f">提示词</label>
-      <textarea id="prompt" style="min-height:92px;font-family:inherit;font-size:13px" placeholder="描述你想生成的画面…">A cinematic 4K aerial view of snow mountains at golden sunrise, photorealistic</textarea>
+      <label class="f">提示词 / 文本</label>
+      <textarea id="prompt" style="min-height:92px;font-family:inherit;font-size:13px" placeholder="描述你想生成的画面，或输入要合成的语音文本…">A cinematic 4K aerial view of snow mountains at golden sunrise, photorealistic</textarea>
 
       <div id="refbox" class="hidden">
-        <label class="f">参考图 <span id="refcnt" class="muted"></span></label>
+        <label class="f">参考素材（图片 / 视频 / 音频） <span id="refcnt" class="muted"></span></label>
         <div class="refs" id="refs"></div>
-        <input type="file" id="rfile" accept="image/*" multiple class="hidden" />
+        <input type="file" id="rfile" accept="image/*,video/mp4,video/quicktime,video/webm,video/3gpp,audio/*,.mp4,.mov,.webm,.3gp,.mp3,.wav,.m4a,.ogg,.flac,.aac,.opus" multiple class="hidden" />
       </div>
 
       <label class="f">模型</label>
       <select id="model"></select>
       <div class="hint" id="minfo"></div>
 
-      <label class="f">分辨率</label>
-      <div class="seg" id="res"></div>
+      <div id="hbox">
+        <label class="f">分辨率</label>
+        <div class="seg" id="res"></div>
 
-      <div id="qbox"><label class="f">质量</label>
-      <div class="seg" id="qual"></div></div>
+        <div id="qbox"><label class="f">质量</label>
+        <div class="seg" id="qual"></div></div>
 
-      <label class="f">画面比例 <span class="sz" id="sizeinfo"></span></label>
-      <div class="asp-grid" id="asp"></div>
-      <div id="cbox" class="row2 hidden" style="margin-top:8px">
-        <div><label class="f">宽 (px)</label><input type="number" id="cw" min="256" max="3840" step="16" /></div>
-        <div><label class="f">高 (px)</label><input type="number" id="ch" min="256" max="3840" step="16" /></div>
+        <label class="f">画面比例 <span class="sz" id="sizeinfo"></span></label>
+        <div class="asp-grid" id="asp"></div>
+        <div id="cbox" class="row2 hidden" style="margin-top:8px">
+          <div><label class="f">宽 (px)</label><input type="number" id="cw" min="256" max="3840" step="16" /></div>
+          <div><label class="f">高 (px)</label><input type="number" id="ch" min="256" max="3840" step="16" /></div>
+        </div>
+      </div>
+
+      <div id="abox" class="hidden">
+        <div class="row2">
+          <div><label class="f">音色（voice）</label><div style="display:flex;gap:6px"><input type="text" id="tvoice" value="alloy" placeholder="alloy / nova / ID / 音色名" list="tvoices" /><button type="button" class="btn" id="tprev" title="试听所选音色">试听</button></div><datalist id="tvoices"><option value="alloy"><option value="echo"><option value="fable"><option value="onyx"><option value="nova"><option value="shimmer"></datalist></div>
+          <div><label class="f">语种（language）</label><select id="tlang"><option value="">自动（随音色）</option><option value="zh">中文 (zh)</option><option value="en">English (en)</option><option value="ja">日本語 (ja)</option><option value="ko">한국어 (ko)</option><option value="vi">Tiếng Việt (vi)</option><option value="fr">Français (fr)</option><option value="de">Deutsch (de)</option><option value="es">Español (es)</option></select></div>
+        </div>
+        <div class="row2">
+          <div><label class="f">语速（speed）</label><input type="number" id="tspeed" value="1.0" min="0.25" max="4.0" step="0.05" /></div>
+          <div><label class="f">格式（format）</label><select id="tfmt"><option value="mp3">MP3</option><option value="wav">WAV (PCM16)</option><option value="opus">OPUS</option><option value="flac">FLAC</option><option value="aac">AAC</option></select></div>
+        </div>
+        <label class="f">风格/语气指令（instructions，可选）</label><input type="text" id="tinst" placeholder="例如：温暖柔和、放慢语速、新闻播报感" />
+        <div id="tprevbox" class="hidden" style="margin-top:8px"></div>
       </div>
 
       <div id="vbox" class="hidden">
         <div class="row2">
-          <div><label class="f">时长 (秒)</label><input type="number" id="dur" value="5" min="1" /></div>
-          <div><label class="f">音频</label><label class="chk"><input type="checkbox" id="aud" /> 生成音频</label></div>
+          <div><label class="f">时长 (4–30 秒)</label><input type="number" id="dur" value="6" min="4" max="30" /></div>
+          <div><label class="f">视频模式（video_mode）</label><select id="vmode"><option value="">自动（默认）</option><option value="edit">视频编辑（edit · 不续拍）</option><option value="extend">视频续拍（extend · 接尾拍）</option></select></div>
         </div>
-        <label class="f">负面提示词（可选）</label><input type="text" id="neg" placeholder="留空使用默认" />
+        <div class="row2">
+          <div><label class="f">声音（audio）</label><select id="aud"><option value="">默认（原生音画同步）</option><option value="true">明确开启音画同步</option><option value="false">静音（无声画面）</option></select></div>
+          <div><label class="f">附加要求（extra，可选）</label><input type="text" id="extra" placeholder="镜头运动 / 光影说明" /></div>
+        </div>
+      </div>
+
+      <div id="negbox">
+        <label class="f">负面提示词（negative_prompt，可选）</label><input type="text" id="neg" placeholder="不希望出现在画面中的元素（留空默认）" />
       </div>
 
       <div class="row2">
@@ -650,13 +698,43 @@ async function pageGenerate() {
     </div>
   </div>`;
 
-  /* ---- reference images ---- */
+  /* ---- reference media (images / videos / audio) ---- */
+  function insertPromptTag(tag) {
+    const el = $('#prompt');
+    if (!el) return;
+    const v = el.value || '';
+    const st = el.selectionStart != null ? el.selectionStart : v.length;
+    const en = el.selectionEnd != null ? el.selectionEnd : v.length;
+    const padL = st > 0 && !/\s$/.test(v.slice(0, st)) ? ' ' : '';
+    const padR = en < v.length && !/^\s/.test(v.slice(en)) ? ' ' : '';
+    el.value = v.slice(0, st) + padL + tag + padR + v.slice(en);
+    el.focus();
+  }
+  function computeRefTags() {
+    const cnt = { image: 0, video: 0, audio: 0 };
+    const pref = { image: '@Image', video: '@Video', audio: '@Audio' };
+    return REFS.map(r => {
+      const k = r.kind || 'image';
+      cnt[k] = (cnt[k] || 0) + 1;
+      return `${pref[k] || '@Image'}${cnt[k]}`;
+    });
+  }
   function drawRefs() {
     const m = cur(), box = $('#refs');
-    $('#refcnt').textContent = `${REFS.length} / ${m.refImages}`;
-    box.innerHTML = REFS.map((r, i) => `<div class="rth"><img src="${r.data}" title="${esc(r.name)}" /><button data-i="${i}" title="移除">×</button></div>`).join('') +
-      (REFS.length < m.refImages ? '<div class="radd" id="radd" title="添加参考图（也可拖入或粘贴）">+</div>' : '');
+    const tags = computeRefTags();
+    $('#refcnt').textContent = `${REFS.length} / ${m.refImages}（支持图片/视频/音频，点角标插入 @Image1/@Video1/@Audio1）`;
+    box.innerHTML = REFS.map((r, i) => {
+      const tag = tags[i];
+      const preview = r.kind === 'video'
+        ? `<video src="${r.data}" muted playsinline preload="metadata" title="${esc(tag + ' ' + r.name)}"></video>`
+        : r.kind === 'audio'
+          ? `<div class="raud" title="${esc(tag + ' ' + r.name)}">🎵<span style="font-size:10px;max-width:64px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.name)}</span></div>`
+          : `<img src="${r.data}" title="${esc(tag + ' ' + r.name)}" />`;
+      return `<div class="rth">${preview}<button type="button" class="rtag" data-ins="${esc(tag)}" title="点击插入 ${esc(tag)}">${esc(tag)}</button><button type="button" class="rdel" data-i="${i}" title="移除 ${esc(tag)}">×</button></div>`;
+    }).join('') +
+      (REFS.length < m.refImages ? '<div class="radd" id="radd" title="添加参考图片 / 视频 / 音频（也可拖入或粘贴）">+</div>' : '');
     box.querySelectorAll('button[data-i]').forEach(b => b.onclick = () => { REFS.splice(+b.dataset.i, 1); drawRefs(); });
+    box.querySelectorAll('button[data-ins]').forEach(b => b.onclick = () => insertPromptTag(b.dataset.ins));
     const add = $('#radd'); if (add) add.onclick = () => $('#rfile').click();
   }
   async function addFiles(files) {
@@ -664,8 +742,8 @@ async function pageGenerate() {
     if (!need) { toast('请先切换到「图生图 / 图生视频」', true); return; }
     const m = cur();
     for (const f of files) {
-      if (!f.type.startsWith('image/')) continue;
-      if (REFS.length >= m.refImages) { toast(`该模型最多 ${m.refImages} 张参考图`, true); break; }
+      if (!refKindOfFile(f)) continue;
+      if (REFS.length >= m.refImages) { toast(`最多上传 ${m.refImages} 个参考素材`, true); break; }
       try { REFS.push(await fileToRef(f)); } catch (e) { toast(e.message, true); }
     }
     drawRefs();
@@ -752,13 +830,31 @@ async function pageGenerate() {
     $('#model').innerHTML = list.map(m => `<option value="${m.id}">${esc(m.label || m.name || m.id)}</option>`).join('');
     $('#model').value = S.model;
     const m = cur();
+    $('#hbox').classList.toggle('hidden', grp === 'audio');
+    $('#abox').classList.toggle('hidden', grp !== 'audio');
     $('#vbox').classList.toggle('hidden', grp !== 'video');
+    $('#negbox').classList.toggle('hidden', grp === 'audio');
     $('#refbox').classList.toggle('hidden', !need);
     $('#cntlbl').textContent = grp === 'video' ? '生成数量（视频较慢）' : '生成数量';
-    $('#go').textContent = need ? '上传参考图并生成' : '立即生成';
+    $('#go').textContent = grp === 'audio' ? '合成语音' : (need ? '上传参考素材并生成' : '立即生成');
+    if (grp === 'audio' && $('#tvoices') && $('#tvoices').dataset.loaded !== '1') {
+      $('#tvoices').dataset.loaded = '1';
+      v1api('/v1/audio/voices', { soft: true }).then(r => {
+        if (r && Array.isArray(r.data) && $('#tvoices')) {
+          const opts = ['alloy','echo','fable','onyx','nova','shimmer'].map(x => `<option value="${x}">`).join('');
+          $('#tvoices').innerHTML = opts + r.data.slice(0, 120).map(v => `<option value="${esc(v.id)}">${esc(v.name)} (${esc(v.language)})</option>`).join('');
+        }
+      }).catch(() => {});
+    }
     if (!need) REFS.length = 0;
     while (m && REFS.length > m.refImages) REFS.pop();
-    if (grp === 'video' && m) { $('#dur').max = m.duration || 10; $('#dur').value = Math.min(parseInt($('#dur').value || '5', 10), m.duration || 10) || 5; }
+    if (grp === 'video' && m) {
+      $('#dur').min = 4; $('#dur').max = m.duration || 30;
+      const dval = parseInt($('#dur').value || '6', 10);
+      $('#dur').value = Math.max(4, Math.min(m.duration || 30, isNaN(dval) ? 6 : dval));
+      if ($('#vmode')) $('#vmode').value = S.vmode || '';
+      if ($('#aud')) $('#aud').value = S.vaudio || '';
+    }
     drawRes(); drawQual(); drawAsp(); drawInfo(); drawRefs();
   }
   document.querySelectorAll('#mtabs button').forEach(b => b.onclick = () => { S.mode = b.dataset.m; drawAll(); });
@@ -770,6 +866,23 @@ async function pageGenerate() {
   // Bind actions before first paint so a draw crash never leaves 立即生成 dead
   $('#clr').onclick = () => { jobs.length = 0; render(); };
   $('#go').onclick = submit;
+  if ($('#vmode')) $('#vmode').onchange = () => { S.vmode = $('#vmode').value; };
+  if ($('#aud')) $('#aud').onchange = () => { S.vaudio = $('#aud').value; };
+  if ($('#tprev')) $('#tprev').onclick = async () => {
+    const v = ($('#tvoice') && $('#tvoice').value.trim()) || 'alloy';
+    const lang = ($('#tlang') && $('#tlang').value) || '';
+    const box = $('#tprevbox');
+    try {
+      toast('加载试听样本…');
+      const qs = new URLSearchParams({ response_format: 'url' });
+      if (lang) qs.set('language', lang);
+      const r = await v1api(`/v1/audio/voices/${encodeURIComponent(v)}/preview?` + qs);
+      if (r && r.url && box) {
+        box.classList.remove('hidden');
+        box.innerHTML = `<audio controls autoplay src="${esc(r.url)}" style="width:100%"></audio>`;
+      }
+    } catch (e) { toast(e.message || '试听失败', true); }
+  };
   try { drawAll(); } catch (e) { console.error('generate drawAll', e); toast('生图页初始化失败：' + (e && e.message || e), true); }
   const sleep = (ms) => new Promise(r => setTimeout(r, ms));
   function extractJobUrls(d) {
@@ -849,7 +962,7 @@ async function pageGenerate() {
       let th;
       const waiting = j.state === 'run' || (!(j.urls && j.urls.length) && !j.error && j.status >= 200 && j.status < 400);
       if (waiting) th = '<div class="spin"></div>';
-      else if (j.urls && j.urls.length) th = isVideoUrl(j.urls[0], j) ? `<video src="${esc(j.urls[0])}" muted preload="metadata"></video>` : `<img src="${esc(j.urls[0])}" />`;
+      else if (j.urls && j.urls.length) th = isVideoUrl(j.urls[0], j) ? `<video src="${esc(j.urls[0])}" muted preload="metadata"></video>` : isAudioUrl(j.urls[0], j) ? `<div style="display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;padding:8px"><span>🔊 音频</span><audio src="${esc(j.urls[0])}" controls style="max-width:100%"></audio></div>` : `<img src="${esc(j.urls[0])}" />`;
       else th = `<div style="color:var(--err)">${esc(httpLabel(j.status))}<br>${esc(friendlyErr(j.error || '').slice(0, 110))}</div>`;
       const ok = !waiting && j.status >= 200 && j.status < 300 && !j.error && j.urls && j.urls.length;
       const chip = waiting ? 'c-busy' : ok ? 'c-ok' : 'c-invalid';
@@ -867,7 +980,9 @@ async function pageGenerate() {
       ? `<div class="hint" style="color:#cbd5e1;padding:28px">${j.state === 'run' ? '还在生成…' : esc(friendlyErr(j.error || '还没有结果'))}</div>`
       : (isVideoUrl(primary, j)
         ? `<video src="${esc(primary)}" controls autoplay playsinline></video>`
-        : `<img src="${esc(primary)}" alt="" />`);
+        : isAudioUrl(primary, j)
+          ? `<audio src="${esc(primary)}" controls autoplay style="width:100%;max-width:460px"></audio>`
+          : `<img src="${esc(primary)}" alt="" />`);
     const rows = urls.map((u, i) => `<div class="media-link"><code title="${esc(absUrl(u))}">${urls.length > 1 ? (i + 1) + '. ' : ''}${esc(absUrl(u))}</code><button class="btn" data-cp="${i}">复制链接</button><button class="btn" data-dl="${i}">下载</button></div>`).join('');
     const m = modal(`<div class="media-pop">
       <h3>${esc(j.prompt || '任务')}</h3>
@@ -988,23 +1103,73 @@ async function pageGenerate() {
     if (!prompt) return toast('请输入提示词', true);
     const m = cur(), need = MODES[S.mode][2];
     if (!m) return toast('请选择模型', true);
-    if (need && !REFS.length) return toast('请先添加参考图', true);
+    if (need && !REFS.length) return toast('请先添加参考素材（图片 / 视频 / 音频）', true);
     if (S.custom && (!(S.cw >= 256 && S.cw <= 3840 && S.cw % 16 === 0) || !(S.ch >= 256 && S.ch <= 3840 && S.ch % 16 === 0))) return toast('自定义尺寸需为 16 的倍数，范围 256–3840', true);
     const n = Math.min(8, Math.max(1, parseInt($('#count').value || '1', 10)));
     const ck = $('#ck').value.trim();
     localStorage.setItem('gen_ck', ck);
-    localStorage.setItem('gen_sel', JSON.stringify({ mode: S.mode, model: S.model, res: S.res, asp: S.asp, custom: S.custom, cw: S.cw, ch: S.ch, q: S.q }));
+    localStorage.setItem('gen_sel', JSON.stringify({ mode: S.mode, model: S.model, res: S.res, asp: S.asp, custom: S.custom, cw: S.cw, ch: S.ch, q: S.q, vmode: S.vmode, vaudio: S.vaudio }));
+    const isAud = m.group === 'audio';
     const isVid = m.group === 'video';
+    if (isAud) {
+      const voice = ($('#tvoice') && $('#tvoice').value.trim()) || 'alloy';
+      const speed = parseFloat(($('#tspeed') && $('#tspeed').value) || '1') || 1.0;
+      const lang = ($('#tlang') && $('#tlang').value) || '';
+      const fmt = ($('#tfmt') && $('#tfmt').value) || 'mp3';
+      const instructions = ($('#tinst') && $('#tinst').value.trim()) || '';
+      const baseAud = { model: m.id, input: prompt, voice, speed, response_format: fmt === 'mp3' ? 'url' : fmt };
+      if (lang) baseAud.language = lang;
+      if (instructions) baseAud.instructions = instructions;
+      for (let i = 0; i < n; i++) {
+        const j = { prompt, model: m.id, desc: `${voice} · ${speed}x · ${fmt}`, state: 'run', at: Date.now(), kind: 'audio' };
+        jobs.unshift(j);
+        const t0 = performance.now();
+        if (baseAud.response_format === 'url') {
+          v1api('/v1/audio/speech', { method: 'POST', body: baseAud, soft: true }).then(d => {
+            d = d || {};
+            if (extractJobUrls(d).length) { applyJobDone(j, d, t0); render(); loadGallery(); return; }
+            applyJobDone(j, { error: apiErr(d, d.http_status || 400) || '语音合成失败', http_status: d.http_status || 0, ok: false }, t0);
+            render();
+          }).catch(e => { Object.assign(j, { state: 'done', error: String(e), ms: performance.now() - t0, at: Date.now() }); render(); });
+        } else {
+          ensureConsoleToken().then(tok => fetch('/v1/audio/speech', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + tok },
+            body: JSON.stringify(baseAud),
+          })).then(async r => {
+            if (!r.ok) {
+              const t = await r.text();
+              throw new Error(apiErr((() => { try { return JSON.parse(t); } catch (_) { return { message: t }; } })(), r.status));
+            }
+            const mUrl = r.headers.get('X-Muse-Media-Url') || '';
+            const blob = await r.blob();
+            const url = mUrl || URL.createObjectURL(blob);
+            applyJobDone(j, { status: 'completed', url, kind: 'audio', ok: true }, t0);
+            render();
+            if (mUrl) loadGallery();
+          }).catch(e => { Object.assign(j, { state: 'done', error: String(e), ms: performance.now() - t0, at: Date.now() }); render(); });
+        }
+      }
+      render();
+      return;
+    }
     const base = { model: m.id, prompt };
     if (S.custom) base.size = `${S.cw}x${S.ch}`; else { if (S.res) base.resolution = S.res; if (S.asp) base.aspect_ratio = S.asp; base.aspect = S.asp; }
     const qual = qualOptions(m).length && S.q !== 'medium' ? S.q : '';
     if (qual) base.quality = qual;
     if (ck) base.cookie = ck;
     if (need) { base.images = REFS.map(r => r.data); }
-    if (isVid) { base.duration = parseInt($('#dur').value || '5', 10); base.audio = $('#aud').checked; if ($('#neg').value.trim()) base.negative_prompt = $('#neg').value.trim(); }
+    if ($('#neg') && $('#neg').value.trim()) base.negative_prompt = $('#neg').value.trim();
+    if (isVid) {
+      base.duration = Math.max(4, Math.min(30, parseInt($('#dur').value || '6', 10) || 6));
+      if ($('#vmode') && $('#vmode').value) base.video_mode = $('#vmode').value;
+      if ($('#aud') && $('#aud').value === 'true') base.audio = true;
+      else if ($('#aud') && $('#aud').value === 'false') base.audio = false;
+      if ($('#extra') && $('#extra').value.trim()) base.extra = $('#extra').value.trim();
+    }
     const path = isVid ? '/v1/videos' : (need ? '/v1/images/edits' : '/v1/images/tasks');
     const kind = isVid ? 'video' : 'image';
-    const desc = `${S.custom ? S.cw + '×' + S.ch : S.res + ' ' + S.asp}${qual ? ' ' + qual : ''}${need ? ' · 参考图' + REFS.length : ''}`;
+    const desc = `${S.custom ? S.cw + '×' + S.ch : (S.res ? S.res + ' ' : '') + S.asp}${isVid ? ' · ' + base.duration + 's' : ''}${base.video_mode ? ' · ' + base.video_mode : ''}${qual ? ' ' + qual : ''}${need ? ' · 参考' + REFS.length : ''}`;
     for (let i = 0; i < n; i++) {
       const j = { prompt, model: m.id, desc, state: 'run', at: Date.now(), kind };
       jobs.unshift(j);
@@ -1073,13 +1238,21 @@ async function pageChat() {
   draw();
 
   try {
-    const d = await api('/api/generate/models', { soft: true });
+    const d = await api('/api/generate/models?include_aliases=1', { soft: true });
     const all = (d && d.data) || [];
-    const chatModels = all.filter(m => !/image|video|seedance|veo|omni/i.test(m.id || ''));
+    const chatModels = all.filter(m => {
+      const id = String(m.id || '').toLowerCase();
+      if (m.alias_for) return m.alias_for === 'muse-spark';
+      if (id === 'muse-spark') return true;
+      return !/image|img|video|vid|tts|speech|audio|dall-e|sora|veo|kling|runway|seedance|flux|midjourney|omni/i.test(id);
+    });
     const sel = $('#cm');
-    sel.innerHTML = (chatModels.length ? chatModels : all).map(m => `<option value="${esc(m.id)}">${esc(m.id)}</option>`).join('');
+    const list = chatModels.length ? chatModels : all;
+    sel.innerHTML = list.map(m => `<option value="${esc(m.id)}">${esc(m.id)}${m.alias_for ? ' (→ muse-spark)' : ''}</option>`).join('');
+    const savedChat = localStorage.getItem('chat_model') || '';
+    if (savedChat && list.some(m => m.id === savedChat)) sel.value = savedChat;
     CHAT.model = sel.value || 'muse-spark';
-    sel.onchange = () => { CHAT.model = sel.value; };
+    sel.onchange = () => { CHAT.model = sel.value; localStorage.setItem('chat_model', CHAT.model); };
   } catch (e) { $('#cst').textContent = '模型列表加载失败：' + e.message; }
 
   async function send() {
@@ -1170,13 +1343,15 @@ async function pageAccounts() {
   <div class="card">
     <div class="tools">
       <div class="l">
-        <select id="fs"><option value="all">状态：全部</option><option value="ok">可用</option><option value="pending_vm">已注册待分配</option><option value="unknown">未检测</option><option value="invalid">异常</option><option value="disabled">已停用</option></select>
+        <select id="fs"><option value="all">状态：全部</option><option value="ok">可用</option><option value="pending_vm">已注册待分配</option><option value="no_quota">额度用尽</option><option value="unknown">未检测</option><option value="invalid">异常</option><option value="disabled">已停用</option></select>
         <select id="so"><option value="imported">按导入时间</option><option value="used">按最近使用</option><option value="success">按成功数</option><option value="name">按名称</option></select>
         <input type="text" id="q" placeholder="搜索 邮箱 / 名称 / ID / 备注" />
       </div>
       <div class="r">
         <button class="btn" data-b="credits">刷新额度</button>
         <button class="btn" data-b="check">检测选中</button>
+        <button class="btn" data-b="keepalive">保活续期</button>
+        <button class="btn" data-b="relogin">重登选中</button>
         <button class="btn" data-x="sel">导出选中</button>
         <button class="btn" data-x="all">导出全部</button>
         <button class="btn" data-b="enable">启用</button>
@@ -1234,9 +1409,11 @@ async function pageAccounts() {
   }
   function draw() {
     $('#tb').innerHTML = AS.items.map(a => {
+      const cp = a.checkpoint_required || /checkpoint/i.test(a.lastError || '');
+      const statusText = cp && a.status === 'invalid' ? '异常 · 需过检查点' : (STATUS[a.status] || a.status || '未检测');
       const st = a.busy
         ? '<span class="chip c-busy">使用中</span>'
-        : `<span class="chip c-${a.status || 'unknown'}" title="${esc(a.lastError || a.note || '')}">${STATUS[a.status] || a.status || '未检测'}</span>`;
+        : `<span class="chip c-${a.status || 'unknown'}" title="${esc(a.lastError || a.note || '')}">${statusText}</span>`;
       const miss = a.essential_ok === false ? ' <span class="chip c-invalid" title="缺少核心 Cookie">缺核心</span>' : '';
       const en = `<label class="en-sw" title="${a.enabled ? '点击停用' : '点击启用'}"><input type="checkbox" data-en="${a.id}" ${a.enabled ? 'checked' : ''} /><span>${a.enabled ? '开' : '关'}</span></label>`;
       const ck = a.hasCookie
@@ -1254,7 +1431,8 @@ async function pageAccounts() {
         <td>${ck}</td>
         <td class="hide-m mono" title="${a.last_used ? fmtTime(tsMs(a.last_used)) : ''}">${agoUnix(a.last_used)}</td>
         <td><div class="acts">
-          <button class="ab" data-a="check" data-id="${a.id}" title="检测 Cookie 并刷新额度">检测</button>
+          <button class="ab" data-a="check" data-id="${a.id}" title="检测 Cookie（401 时自动重登）">检测</button>
+          <button class="ab" data-a="relogin" data-id="${a.id}" title="强制重登（密码或邮箱 OTP）">重登</button>
           <button class="ab" data-a="quota" data-id="${a.id}" title="查询额度">额度</button>
           <button class="ab" data-a="edit" data-id="${a.id}">编辑</button>
           <button class="ab" data-a="reset" data-id="${a.id}" title="重新检测 / 恢复">恢复</button>
@@ -1278,9 +1456,18 @@ async function pageAccounts() {
         toast('检测中…');
         const r = await api(`/api/accounts/${id}/check`, { method: 'POST' });
         const pending = (r.note || r.message || '工作区尚未分配（等 VM 供货）').replace(/^登录态有效[，,·]?\s*/, '');
+        const relogTag = r.relogged ? '（已自动重登）' : '';
         toast(r.ok
-          ? (r.assigned === false ? ('登录态有效 · ' + pending) : '登录有效，工作区已分配')
+          ? (r.assigned === false ? ('登录态有效' + relogTag + ' · ' + pending) : ('登录有效' + relogTag + '，工作区已分配'))
           : ('检测失败: ' + (r.error || r.message || r.status)), !r.ok);
+      }
+      else if (act === 'relogin') {
+        toast('正在自动重登…');
+        const r = await api(`/api/accounts/${id}/relogin`, { method: 'POST' });
+        const via = r.method === 'password' ? '密码' : (r.method === 'otp' ? '邮箱 OTP' : '自动');
+        toast(r.ok
+          ? (`重登成功（${via}）` + (r.assigned === false ? ' · 工作区待分配' : ''))
+          : ((r.checkpoint_required ? `重登已刷新（${via}），但触发安全检查点: ` : '重登失败: ') + (r.error || r.message || '未知错误')), !r.ok);
       }
       else if (act === 'quota') { toast('查询额度…'); const r = await api(`/api/accounts/${id}/quota`, { method: 'POST' }); toast(r.found ? (`额度：${r.plan || '?'}，周用量已用 ${r.weekly_used_pct ?? '?'}%`) : ('未读到额度' + (r.error || r.message ? ': ' + (r.error || r.message) : '')), !r.found); }
       else if (act === 'toggle') await api('/api/accounts/' + id, { method: 'PATCH', body: { enabled: !a.enabled } });
@@ -1303,9 +1490,10 @@ async function pageAccounts() {
     if (!AS.sel.size) return toast('请先勾选账号', true);
     if (action === 'delete' && !await ask(`删除选中的 ${AS.sel.size} 个账号？`)) return;
     try {
-      if (action === 'check' || action === 'credits') toast('处理中，请稍候…');
+      if (action === 'check' || action === 'credits' || action === 'keepalive' || action === 'relogin') toast('处理中，请稍候…');
       const r = await api('/api/accounts/batch', { method: 'POST', body: { ids: [...AS.sel], action } });
-      toast(action === 'check' ? `有效 ${r.valid} · 失效 ${r.invalid}` : action === 'credits' ? `额度已刷新 ${r.valid} · 失败 ${r.failed || r.invalid || 0}` : `已处理 ${r.affected}`);
+      const rl = r.relogged ? `（重登 ${r.relogged}）` : '';
+      toast(action === 'check' ? `有效 ${r.valid}${rl} · 失效 ${r.invalid}` : action === 'keepalive' ? `保活成功 ${r.valid}${rl} · 失败 ${r.invalid + (r.failed || 0)}` : action === 'relogin' ? `重登成功 ${r.valid} · 失败 ${r.invalid + (r.failed || 0)}` : action === 'credits' ? `额度已刷新 ${r.valid} · 失败 ${r.failed || r.invalid || 0}` : `已处理 ${r.affected}`);
       if (action === 'delete') AS.sel.clear();
       load();
     } catch (e) { toast(e.message, true); }
@@ -1421,7 +1609,7 @@ async function pageSettings() {
     card('注册 / 补号默认', '新注册账号的地区、入池与保活', `<div class="form-grid">
       <div><label class="f">默认地区</label><input type="text" id="default_region" value="${esc(s.default_region || 'US')}" /></div>
       ${bool('default_into_pool', '成功后入池', s.default_into_pool !== false, '只保存任务', '写入本地号池')}
-      ${bool('proxy_scheduled_keepalive', '定时保活', !!s.proxy_scheduled_keepalive, '关闭', '开启（本地号池 renew）')}
+      ${bool('proxy_scheduled_keepalive', '定时保活', !!s.proxy_scheduled_keepalive, '关闭', '开启（自动续期 + 失效自动重登）')}
       <div class="span2"><label class="f">注册客户端标识 Signup Client</label><input type="text" id="signup_client" value="${esc(s.signup_client || '')}" placeholder="协议客户端标识" /></div>
       <div class="span2"><label class="f">Muse 协议基址 Signup Muse Base</label><input type="text" id="signup_muse_base" value="${esc(s.signup_muse_base || '')}" placeholder="可选覆盖" /></div>
     </div>`),
@@ -1483,9 +1671,6 @@ async function pageSettings() {
   let lastTab = ''; try { lastTab = localStorage.getItem('settings_tab') || ''; } catch (_) {}
   showTab(lastTab);
   const rm = $('#result_mode'); if (rm) rm.value = (s.result_mode === 'r2' ? 'r2' : 'direct');
-  ['media_auth_required','rewrite_media_urls','console_generate_enabled','charge_on_upstream_error','default_into_pool','proxy_scheduled_keepalive'].forEach(id => {
-    const el = $('#' + id); if (el) el.value = String(!!$('#' + id.replace(/^/,'')));
-  });
   $('#media_auth_required').value = String(!!s.media_auth_required);
   $('#rewrite_media_urls').value = String(s.rewrite_media_urls !== false);
   $('#console_generate_enabled').value = String(s.console_generate_enabled !== false);

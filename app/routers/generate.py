@@ -51,7 +51,7 @@ async def generate_token(request: Request):
 
 
 @router.get("/models")
-async def generate_models(request: Request):
+async def generate_models(request: Request, include_aliases: bool = False):
     require_admin(request)
     settings = get_settings()
     if not _playground_on(settings):
@@ -61,7 +61,7 @@ async def generate_models(request: Request):
         )
     from app.muse_engine.service import local_models
 
-    body = local_models()
+    body = local_models(include_aliases=include_aliases)
     return {"ok": True, "object": "list", "data": body.get("data") or []}
 
 

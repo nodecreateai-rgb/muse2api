@@ -218,6 +218,14 @@ class MuseGenerationError(RuntimeError):
     pass
 
 
+class MuseCheckpointError(MuseGenerationError):
+    """Account is gated by a Meta web security checkpoint (checkpointRequired)."""
+
+    def __init__(self, message: str, checkpoint_url: str = ""):
+        super().__init__(message)
+        self.checkpoint_url = checkpoint_url
+
+
 class MuseProxyError(MuseGenerationError):
     """The account's configured proxy failed; this is not Cookie invalidation."""
 
@@ -577,49 +585,149 @@ class MuseEngine:
             if not isinstance(sj, dict):
                 raise MuseGenerationError("/api/session HTTP 200 返回非对象 JSON")
 
-            def _take_cookies(resp) -> None:
-                for c in resp.cookies:
-                    if c.value:
-                        cur_cookies[c.name] = c.value
-                    if c.expires:
-                        cur_exp[c.name] = int(float(c.expires))
-                try:
-                    import re as _re
+            def _take_raw_headers(raw_hdrs) -> list[str]:
+                if raw_hdrs is None:
+                    return []
+                for getter in ("getlist", "get_list", "get_all"):
+                    fn = getattr(raw_hdrs, getter, None)
+                    if callable(fn):
+                        try:
+                            vals = list(fn("Set-Cookie") or ())
+                            if vals:
+                                return vals
+                            vals = list(fn("set-cookie") or ())
+                            if vals:
+                                return vals
+                        except Exception:
+                            pass
+                multi = getattr(raw_hdrs, "multi_items", None)
+                if callable(multi):
+                    try:
+                        return [v for k, v in multi() if str(k).lower() == "set-cookie"]
+                    except Exception:
+                        pass
+                return []
 
-                    _now = time.time()
-                    for _raw in resp.headers.get_list("set-cookie") or []:
-                        _part = _raw.split(";", 1)[0]
-                        if "=" not in _part:
-                            continue
-                        _name, _val = _part.split("=", 1)
-                        _name = _name.strip()
-                        _val = _val.strip()
-                        if not _name or not _val:
-                            continue
-                        cur_cookies[_name] = _val
-                        _m = _re.search(r"max-age=(\d+)", _raw, _re.I)
-                        if _m:
-                            cur_exp[_name] = int(_now) + int(_m.group(1))
-                except Exception:
-                    pass
+            def _take_cookies(resp) -> None:
+                from app.pool.store import parse_set_cookie_headers
+
+                raw_headers = _take_raw_headers(getattr(getattr(resp, "raw", None), "headers", None))
+                if not raw_headers:
+                    raw_headers = _take_raw_headers(getattr(resp, "headers", None))
+                if not raw_headers and getattr(resp, "headers", None):
+                    sc = resp.headers.get("set-cookie") or resp.headers.get("Set-Cookie")
+                    if sc:
+                        raw_headers = [sc]
+                updates, deleted, exps = parse_set_cookie_headers(raw_headers)
+                for k in deleted:
+                    cur_cookies.pop(k, None)
+                    cur_exp.pop(k, None)
+                for c in getattr(resp, "cookies", ()) or ():
+                    if getattr(c, "name", None) and getattr(c, "value", None):
+                        cur_cookies[c.name] = c.value
+                    if getattr(c, "name", None) and getattr(c, "expires", None):
+                        try:
+                            exp_i = int(float(c.expires))
+                            if exp_i > 0:
+                                cur_exp[c.name] = exp_i
+                        except (TypeError, ValueError):
+                            pass
+                for k, v in updates.items():
+                    cur_cookies[k] = v
+                for k, ts in exps.items():
+                    cur_exp[k] = ts
 
             _take_cookies(r)
+            if sj.get("status") == "unavailable":
+                issue = sj.get("vm_resolution_issue") or {}
+                if isinstance(issue, dict) and issue.get("kind") == "retryable":
+                    time.sleep(1.0)
+                    try:
+                        headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cur_cookies.items() if v)
+                        retry_r = http_session.get(
+                            "https://muse.ai/api/session?vm_state=live",
+                            headers=headers,
+                            timeout=12,
+                            allow_redirects=False,
+                            **proxy_options,
+                        )
+                        if retry_r.status_code == 401:
+                            raise MuseAuthError("会话认证失败 (/api/session HTTP 401)，请在官网确认登录后重新导入 cookie")
+                        if retry_r.status_code == 200:
+                            sj_retry = retry_r.json()
+                            if isinstance(sj_retry, dict):
+                                sj = sj_retry
+                                r = retry_r
+                                _take_cookies(retry_r)
+                    except (MuseAuthError, MuseProxyError):
+                        raise
+                    except Exception:
+                        pass
+
+            checkpoint_info: dict[str, Any] = {}
+            if sj.get("status") == "unavailable":
+                checkpoint_info = MuseEngine.probe_unavailable_reason(cur_cookies, proxy=proxy)
+                if checkpoint_info.get("checkpoint_required"):
+                    cp_url = str(checkpoint_info.get("checkpoint_url") or "")
+                    cp_msg = (
+                        "账号触发 Meta 安全检查点 (checkpointRequired)，需在浏览器完成人机/身份验证"
+                        + (f": {cp_url}" if cp_url else "")
+                    )
+                    if require_assigned:
+                        raise MuseCheckpointError(cp_msg, checkpoint_url=cp_url)
+                    refreshed = (r.headers.get("x-hatch-session-refreshed") or "").strip() == "1"
+                    return {
+                        "ok": False,
+                        "assigned": False,
+                        "refreshed": refreshed,
+                        "status": "unavailable",
+                        "checkpoint_required": True,
+                        "checkpoint_url": cp_url,
+                        "error": cp_msg,
+                        "message": cp_msg,
+                        "vm_id": sj.get("vm_id"),
+                        "vm_state": sj.get("vm_state"),
+                        "wake_ok": False,
+                        "wake_requested": False,
+                        "session": sj,
+                        "cookies": cur_cookies,
+                        "cookies_exp": cur_exp,
+                    }
+
             assigned = sj.get("status") == "assigned"
-            if not assigned:
-                # 新号 status=none、没有 vm。先租 standard 工作区，再续签一次。
+            lease_status: int | None = None
+            if not assigned and sj.get("status") != "unavailable":
+                # 新号 status=none、没有 vm。优先用浏览器 TLS 指纹（curl_cffi）租 standard 工作区。
                 try:
                     headers["Cookie"] = "; ".join(
                         f"{k}={v}" for k, v in cur_cookies.items() if v
                     )
                     headers["Content-Type"] = "application/json"
-                    leased = http_session.post(
-                        "https://muse.ai/api/hatch/lease-vm",
-                        headers=headers,
-                        json={"vmType": "standard"},
-                        timeout=20,
-                        allow_redirects=False,
-                        **proxy_options,
-                    )
+                    leased = None
+                    if type(http_session).__module__.startswith("requests."):
+                        try:
+                            from curl_cffi.requests import Session as _CffiSession
+
+                            with _CffiSession(impersonate="chrome", timeout=20) as _cs:
+                                leased = _cs.post(
+                                    "https://muse.ai/api/hatch/lease-vm",
+                                    headers=headers,
+                                    json={"vmType": "standard"},
+                                    allow_redirects=False,
+                                    proxies=proxy_options.get("proxies") if proxy_options else None,
+                                )
+                        except ImportError:
+                            leased = None
+                    if leased is None:
+                        leased = http_session.post(
+                            "https://muse.ai/api/hatch/lease-vm",
+                            headers=headers,
+                            json={"vmType": "standard"},
+                            timeout=20,
+                            allow_redirects=False,
+                            **proxy_options,
+                        )
+                    lease_status = int(getattr(leased, "status_code", 0) or 0)
                     if proxy and leased.status_code == 407:
                         raise MuseProxyError("账号代理认证失败 (HTTP 407)，未完成工作区租用")
                     if leased.status_code == 401:
@@ -650,7 +758,7 @@ class MuseEngine:
                                 assigned = sj.get("status") == "assigned"
                 except (MuseAuthError, MuseProxyError):
                     raise
-                except requests.RequestException:
+                except Exception:
                     pass
             if not assigned and require_assigned:
                 raise MuseGenerationError(
@@ -701,7 +809,17 @@ class MuseEngine:
                 "assigned": assigned,
                 "refreshed": refreshed,
                 "status": sj.get("status"),
-                "message": "" if assigned else "登录态有效，但工作区尚未分配（等 VM 供货）",
+                "checkpoint_required": False,
+                "lease_status": lease_status,
+                "message": (
+                    ""
+                    if assigned
+                    else (
+                        "登录态有效，但工作区暂不可用 (status=unavailable)"
+                        if sj.get("status") == "unavailable"
+                        else "登录态有效，但工作区尚未分配（等 VM 供货）"
+                    )
+                ),
                 "vm_id": vm_id,
                 "vm_state": vm_state,
                 "wake_ok": wake_ok,
@@ -710,6 +828,51 @@ class MuseEngine:
                 "cookies": cur_cookies,
                 "cookies_exp": cur_exp,
             }
+
+    @staticmethod
+    def probe_unavailable_reason(cookies: dict, proxy: dict | None = None) -> dict[str, Any]:
+        """Inspect /api/hatch/quota with browser TLS to detect Meta checkpointRequired blocks."""
+        if not (cookies or {}).get("hatch_sess"):
+            return {}
+        try:
+            from curl_cffi.requests import Session as _CffiSession
+        except ImportError:
+            return {}
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+            ),
+            "Origin": "https://muse.ai",
+            "Referer": "https://muse.ai/",
+            "Cookie": "; ".join(f"{k}={v}" for k, v in (cookies or {}).items() if v),
+        }
+        try:
+            with request_proxy_context(proxy) as opts, _CffiSession(
+                impersonate="chrome", timeout=10
+            ) as s:
+                resp = s.get(
+                    "https://muse.ai/api/hatch/quota",
+                    headers=headers,
+                    allow_redirects=False,
+                    proxies=opts.get("proxies") if opts else None,
+                )
+            if resp.status_code == 403:
+                data = resp.json() if getattr(resp, "text", None) else {}
+                if isinstance(data, dict) and (
+                    data.get("type") == "checkpointRequired"
+                    or "checkpoint" in str(data.get("type") or "").lower()
+                    or "checkpoint_url" in data
+                ):
+                    return {
+                        "checkpoint_required": True,
+                        "checkpoint_url": str(data.get("checkpoint_url") or ""),
+                        "error_type": str(data.get("type") or "checkpointRequired"),
+                        "detail": str(data.get("detail") or data.get("title") or "Checkpoint required"),
+                    }
+        except Exception:
+            return {}
+        return {}
 
     def _apply_fingerprint(self, fp: dict) -> bool:
         """一号一指纹：按账号指纹覆盖 UA / 视口 / DO NOT TRACK 等，避免同浏览器特征。"""

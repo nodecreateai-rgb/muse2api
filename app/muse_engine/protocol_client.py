@@ -264,6 +264,7 @@ class HatchProtocolClient:
         self.timings: dict[str, float] = {}
         self.timing_meta: dict[str, object] = {}
         self._http_session = requests.Session()
+        self._active_http_options: dict | None = None
         self._send_lock: asyncio.Lock | None = None
 
     def _mark(self, name: str) -> None:
@@ -310,12 +311,18 @@ class HatchProtocolClient:
         response = None
         for attempt in range(2):
             try:
-                with request_proxy_context(self.proxy) as options:
-                    # Prefer Session so warm TLS to muse.ai can be reused within this client.
+                if self._active_http_options is not None:
                     response = self._http_session.request(
                         method, url, headers=headers, json=body, timeout=30,
-                        allow_redirects=False, **options,
+                        allow_redirects=False, **self._active_http_options,
                     )
+                else:
+                    with request_proxy_context(self.proxy) as options:
+                        # Prefer Session so warm TLS to muse.ai can be reused within this client.
+                        response = self._http_session.request(
+                            method, url, headers=headers, json=body, timeout=30,
+                            allow_redirects=False, **options,
+                        )
             except requests.RequestException as exc:
                 if attempt == 0:
                     time.sleep(0.5)
@@ -484,55 +491,63 @@ class HatchProtocolClient:
         connectable_states = ("", "RUNNING", "UNKNOWN")
         cached = self._pop_remembered_session(self.cookies, self.proxy)
         used_cached = False
-        if (
-            cached
-            and cached.get("status") == "assigned"
-            and cached.get("endpoint_url")
-            and str(cached.get("vm_state") or "").upper() in connectable_states
-        ):
-            session = cached
-            now_mark = time.perf_counter()
-            self.timings.setdefault("session_start", now_mark)
-            self.timings.setdefault("session", now_mark)
-            used_cached = True
-        else:
-            session = self._fetch_live_session(connectable_states)
-
-        vm_id, endpoint = self._validate_hatch_session(session, connectable_states)
-        try:
-            auth_token, notary = self._fetch_hatch_token(session, endpoint)
-        except MuseGenerationError:
-            if not used_cached:
-                raise
-            # Cached session may have gone stale; re-fetch live session + wake once.
-            session = self._fetch_live_session(connectable_states)
-            vm_id, endpoint = self._validate_hatch_session(session, connectable_states)
-            auth_token, notary = self._fetch_hatch_token(session, endpoint)
-
-        for ws_attempt in range(3):
+        # Keep one HTTPProxyRelay active across all bootstrap HTTP requests so
+        # self._http_session reuses a single warm TLS connection to muse.ai.
+        with request_proxy_context(self.proxy) as http_options:
+            self._active_http_options = http_options
             try:
-                await self._dial_noise_ws(session, vm_id, auth_token, notary)
-                break
-            except (MuseAuthError, MuseProxyError, MuseGenerationError):
-                raise
-            except Exception as exc:
-                # Idle/sleeping VMs often return vm_state="UNKNOWN" and reject WS with InvalidStatus
-                # (e.g. 502/503/404) until /api/hatch/vm/wake is issued and ingress boots.
-                transient_ws = isinstance(exc, (InvalidStatus, ConnectionClosed, ConnectionError, asyncio.TimeoutError, OSError))
-                if ws_attempt < 2 and transient_ws:
-                    self._wake_vm_best_effort(vm_id, retry_count=ws_attempt + 1)
-                    await asyncio.sleep(1.5 if ws_attempt == 0 else 2.5)
+                if (
+                    cached
+                    and cached.get("status") == "assigned"
+                    and cached.get("endpoint_url")
+                    and str(cached.get("vm_state") or "").upper() in connectable_states
+                ):
+                    session = cached
+                    now_mark = time.perf_counter()
+                    self.timings.setdefault("session_start", now_mark)
+                    self.timings.setdefault("session", now_mark)
+                    used_cached = True
+                else:
+                    session = self._fetch_live_session(connectable_states)
+
+                vm_id, endpoint = self._validate_hatch_session(session, connectable_states)
+                try:
+                    auth_token, notary = self._fetch_hatch_token(session, endpoint)
+                except MuseGenerationError:
+                    if not used_cached:
+                        raise
+                    # Cached session may have gone stale; re-fetch live session + wake once.
                     session = self._fetch_live_session(connectable_states)
                     vm_id, endpoint = self._validate_hatch_session(session, connectable_states)
                     auth_token, notary = self._fetch_hatch_token(session, endpoint)
-                    continue
-                error = MuseProxyError if self.proxy else MuseGenerationError
-                if isinstance(exc, InvalidStatus):
-                    sc = getattr(getattr(exc, "response", None), "status_code", None)
-                    detail = f"InvalidStatus HTTP {sc}" if sc is not None else "InvalidStatus"
-                else:
-                    detail = type(exc).__name__
-                raise error(f"Noise WebSocket connection failed ({detail})") from None
+
+                for ws_attempt in range(3):
+                    try:
+                        await self._dial_noise_ws(session, vm_id, auth_token, notary)
+                        break
+                    except (MuseAuthError, MuseProxyError, MuseGenerationError):
+                        raise
+                    except Exception as exc:
+                        transient_ws = isinstance(
+                            exc,
+                            (InvalidStatus, ConnectionClosed, ConnectionError, asyncio.TimeoutError, OSError),
+                        )
+                        if ws_attempt < 2 and transient_ws:
+                            self._wake_vm_best_effort(vm_id, retry_count=ws_attempt + 1)
+                            await asyncio.sleep(1.5 if ws_attempt == 0 else 2.5)
+                            session = self._fetch_live_session(connectable_states)
+                            vm_id, endpoint = self._validate_hatch_session(session, connectable_states)
+                            auth_token, notary = self._fetch_hatch_token(session, endpoint)
+                            continue
+                        error = MuseProxyError if self.proxy else MuseGenerationError
+                        if isinstance(exc, InvalidStatus):
+                            sc = getattr(getattr(exc, "response", None), "status_code", None)
+                            detail = f"InvalidStatus HTTP {sc}" if sc is not None else "InvalidStatus"
+                        else:
+                            detail = type(exc).__name__
+                        raise error(f"Noise WebSocket connection failed ({detail})") from None
+            finally:
+                self._active_http_options = None
         self.closing = False
         self._closed_error = None
         self.receiver_task = asyncio.create_task(self._receiver())

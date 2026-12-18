@@ -8,7 +8,7 @@ RUN if [ -n "$APT_MIRROR" ]; then \
         [ -f /etc/apt/sources.list ] && sed -i "s|deb.debian.org|$APT_MIRROR|g" /etc/apt/sources.list || true; \
     fi \
     && apt-get -o Acquire::Retries=5 update \
-    && apt-get -o Acquire::Retries=5 install -y --no-install-recommends ca-certificates curl tzdata \
+    && apt-get -o Acquire::Retries=5 install -y --no-install-recommends ca-certificates curl ffmpeg tzdata \
     && rm -rf /var/lib/apt/lists/*
 
 ENV TZ=Asia/Shanghai \

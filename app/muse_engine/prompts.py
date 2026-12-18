@@ -15,7 +15,82 @@ _KIND_LABELS = {
     "document": ("份", "文档"),
 }
 _KIND_TOKENS = {"image": "图", "video": "视频", "audio": "音频", "document": "文档"}
-_REFERENCE_TOKEN = re.compile(r"\[(?:图|视频|音频|文档)\d+\]")
+_KIND_TAGS = {"image": "Image", "video": "Video", "audio": "Audio"}
+_REFERENCE_TOKEN = re.compile(r"\[(?:图|视频|音频|文档)\d+\]|@(?:Image|Video|Audio)\d+", re.I)
+
+
+# Muse Video 2：单段 4–30 秒，6 种画幅
+VIDEO_MIN_SECONDS, VIDEO_MAX_SECONDS = 4, 30
+VIDEO_RATIOS = {
+    "21:9": 21 / 9,
+    "16:9": 16 / 9,
+    "4:3": 4 / 3,
+    "1:1": 1.0,
+    "3:4": 3 / 4,
+    "9:16": 9 / 16,
+}
+_RATIO_WORDS = {
+    "9:16": ("9:16", "9/16", "portrait", "vertical", "竖屏"),
+    "16:9": ("16:9", "16/9", "landscape", "horizontal", "横屏"),
+    "21:9": ("21:9", "21/9", "ultrawide", "ultra-wide", "cinema", "超宽"),
+    "1:1": ("1:1", "1/1", "square", "正方形", "方形"),
+    "4:3": ("4:3", "4/3"),
+    "3:4": ("3:4", "3/4"),
+}
+VIDEO_RATIO_TEXT = {
+    "21:9": ("21:9超宽银幕横屏", "21:9 ultra-wide cinematic landscape video，宽高比约 2.33:1，严禁生成竖屏"),
+    "4:3": ("4:3横向", "4:3 landscape video，宽略大于高，严禁生成竖屏或 16:9 宽屏"),
+    "1:1": ("1:1正方形", "1:1 square video，宽高完全相等，严禁生成横屏或竖屏"),
+    "3:4": ("3:4竖向", "3:4 portrait video，高略大于宽，严禁生成横屏或 9:16 全屏竖版"),
+}
+
+
+def video_ratio(aspect_ratio: str | None, size: str | None = None) -> str | None:
+    """Map aspect_ratio / size to Muse Video 2 supported 6 ratios, or nearest WxH ratio."""
+    for text in ((aspect_ratio or "").strip().lower(), (size or "").strip().lower()):
+        if not text:
+            continue
+        for ratio in ("21:9", "16:9", "9:16", "4:3", "3:4", "1:1"):
+            if any(word in text for word in _RATIO_WORDS[ratio]):
+                return ratio
+        m = re.match(r"^(\d+(?:\.\d+)?)\s*[x×*:/]\s*(\d+(?:\.\d+)?)$", text)
+        if m and float(m.group(2)) > 0:
+            value = float(m.group(1)) / float(m.group(2))
+            return min(VIDEO_RATIOS, key=lambda k: abs(VIDEO_RATIOS[k] - value))
+    return None
+
+
+def video_seconds(duration: int | None) -> int:
+    """Clamp duration to Muse Video 2 range 4–30 seconds (default 6)."""
+    try:
+        value = int(duration) if duration else 6
+    except (TypeError, ValueError):
+        value = 6
+    return max(VIDEO_MIN_SECONDS, min(VIDEO_MAX_SECONDS, value))
+
+
+def video_mode_instruction(mode: str | None, kinds: list[str]) -> str:
+    """Describe reference video intent: edit (do not continue) or extend seamlessly."""
+    if "video" not in kinds:
+        return ""
+    m = (mode or "").strip().lower()
+    if m in ("edit", "restyle", "编辑"):
+        return (
+            "这是视频编辑任务：直接编辑 @Video1（[视频1]），不要接着它往下拍（Edit @Video1, do not continue it）；"
+            "按下面的要求修改，场景、动作、镜头运动和节奏跟随 @Video1"
+        )
+    if m in ("extend", "continue", "续拍", "延长"):
+        return (
+            "这是视频续拍任务：接着 @Video1（[视频1]）的最后一帧无缝往下拍（Continue seamlessly from the end of @Video1），"
+            "人物、服装、场景、光线和声音保持一致，不要重复 @Video1 已有的内容"
+        )
+    return ""
+
+
+def videos_first(refs: list[str], kinds: list[str]) -> tuple[list[str], list[str]]:
+    """Put reference videos before images/audio in edit mode so muse.ai treats video as base clip."""
+    order = sorted(range(len(refs)), key=lambda i: 0 if kinds[i] == "video" else 1)
+    return [refs[i] for i in order], [kinds[i] for i in order]
 
 
 class PromptError(ValueError):
@@ -104,8 +179,10 @@ def _reference_legend(kinds: list[str]) -> str:
     parts = []
     for index, kind in enumerate(kinds, 1):
         seen[kind] += 1
+        tag = _KIND_TAGS.get(kind)
+        label = f"[{_KIND_TOKENS[kind]}{seen[kind]}]" + (f" / @{tag}{seen[kind]}" if tag else "")
         parts.append(
-            f"[{_KIND_TOKENS[kind]}{seen[kind]}] 是第 {index} 个附件（{_KIND_LABELS[kind][1]}）"
+            f"{label} 是第 {index} 个附件（{_KIND_LABELS[kind][1]}）"
         )
     return "附件对照：" + "，".join(parts)
 
@@ -115,6 +192,9 @@ def build_image_prompt(
     *,
     size: str | None = None,
     aspect_ratio: str | None = None,
+    resolution: str | None = None,
+    quality: str | None = None,
+    negative_prompt: str | None = None,
     extra: str | None = None,
     kinds: list[str] | None = None,
     ref_count: int = 0,
@@ -141,18 +221,35 @@ def build_image_prompt(
         ]
     ar = (aspect_ratio or "").strip().lower()
     sz = (size or "").strip().lower()
-    if any(k in ar or k in sz for k in ("9:16", "9/16", "portrait", "竖屏", "720x1280", "1080x1920")):
+    ratio = video_ratio(aspect_ratio, size)
+    if ratio == "9:16" or any(k in ar or k in sz for k in ("9:16", "9/16", "portrait", "竖屏", "720x1280", "1080x1920")):
         parts.append(
-            "【画面构图与比例要求】：严格 9:16 竖屏满屏画幅（9:16 vertical portrait aspect ratio）"
+            "【画面构图与比例要求】：严格 9:16 竖屏满屏画幅（9:16 vertical portrait aspect ratio，高大于宽的手机全屏竖版画面），绝对不要生成横屏，保持垂直构图"
         )
-    elif any(k in ar or k in sz for k in ("16:9", "16/9", "landscape", "横屏", "1280x720", "1920x1080")):
+    elif ratio == "21:9" or any(k in ar or k in sz for k in ("21:9", "21/9", "ultrawide", "ultra-wide", "2560x1080")):
+        parts.append("【画面构图与比例要求】：21:9 超宽银幕画幅（21:9 ultra-wide landscape aspect ratio）")
+    elif ratio == "16:9" or any(k in ar or k in sz for k in ("16:9", "16/9", "landscape", "横屏", "1280x720", "1920x1080")):
         parts.append("【画面构图与比例要求】：16:9 宽屏横屏画幅（16:9 widescreen landscape aspect ratio）")
-    elif any(k in ar or k in sz for k in ("1:1", "square", "正方形", "1024x1024")):
+    elif ratio == "1:1" or any(k in ar or k in sz for k in ("1:1", "square", "正方形", "1024x1024")):
         parts.append("【画面构图与比例要求】：1:1 正方形画幅（1:1 square aspect ratio）")
+    elif ratio == "4:3" or any(k in ar or k in sz for k in ("4:3", "4/3")):
+        parts.append("【画面构图与比例要求】：4:3 比例画幅")
+    elif ratio == "3:4" or any(k in ar or k in sz for k in ("3:4", "3/4")):
+        parts.append("【画面构图与比例要求】：3:4 竖向画幅")
     elif aspect_ratio:
         parts.append(f"【画面构图与比例要求】：{aspect_ratio} 画面比例")
     elif size:
         parts.append(f"尺寸/比例：{size}")
+    if resolution:
+        parts.append(f"画质规格：{resolution}")
+    if quality and str(quality).strip().lower() not in ("", "medium", "auto"):
+        parts.append(f"细节品质：{quality}")
+    if negative_prompt and str(negative_prompt).strip():
+        parts.append(f"避免出现：{str(negative_prompt).strip()}")
+    if has_ref and "image" in kinds:
+        parts.append(
+            "【纯净画面要求】：彻底清除并去除参考图中的所有文字、水印、签名、角标及Logo标记（clean image without any watermark, text, or logo），输出绝对纯净无字画面"
+        )
     if extra:
         parts.append(str(extra))
     return "，".join(parts)
@@ -165,14 +262,16 @@ def build_video_prompt(
     size: str | None = None,
     aspect_ratio: str | None = None,
     resolution: str | None = None,
+    video_mode: str | None = None,
+    audio: bool | None = None,
+    negative_prompt: str | None = None,
     extra: str | None = None,
     kinds: list[str] | None = None,
     ref_count: int = 0,
 ) -> str:
     user_prompt = (prompt or "").strip()
-    ar = (aspect_ratio or "").strip().lower()
-    sz = (size or "").strip().lower()
-    dur = duration or 6
+    dur = video_seconds(duration)
+    ratio = video_ratio(aspect_ratio, size)
     has_ref = ref_count > 0
     kinds = kinds or (["image"] * ref_count)
     if any(k != "image" for k in kinds):
@@ -196,12 +295,23 @@ def build_video_prompt(
             "基于我本次上传的参考图片附件作为第一帧参考图（严禁使用历史图片或任何其他图像，"
             "必须严格以我当前刚刚上传并附带在此处的这张图片为起始帧）"
         )
+    mode_note = video_mode_instruction(video_mode, kinds)
+    if mode_note:
+        reference_instruction = f"{reference_instruction}；{mode_note}"
     gen_word = "图生视频" if all(k == "image" for k in kinds) else "视频"
-    is_vertical = any(
-        k in ar or k in sz for k in ("9:16", "9/16", "portrait", "竖屏", "720x1280", "1080x1920")
-    )
     parts: list[str] = []
-    if is_vertical:
+    if ratio in VIDEO_RATIO_TEXT:
+        zh, en = VIDEO_RATIO_TEXT[ratio]
+        if has_ref:
+            parts.append(
+                f"{reference_instruction}：生成一个严格{zh}{gen_word}（{en}，时长严格为 {dur} 秒）：{user_prompt}"
+            )
+        else:
+            parts.append(
+                f"全新文生视频创作（纯文本全新生成，严禁参考任何历史图片或上下文）："
+                f"生成一个严格{zh}视频（{en}，时长严格为 {dur} 秒）：{user_prompt}"
+            )
+    elif ratio == "9:16":
         if has_ref:
             parts.append(
                 f"{reference_instruction}：生成一个严格9:16竖屏手机满屏的动态{gen_word}"
@@ -210,18 +320,18 @@ def build_video_prompt(
         else:
             parts.append(
                 f"全新文生视频创作（纯文本全新生成，严禁参考任何历史图片或上下文）："
-                f"生成一个严格9:16竖屏手机满屏视频（时长严格为 {dur} 秒）：{user_prompt}"
+                f"生成一个严格9:16竖屏手机满屏视频（9:16 vertical portrait video，时长严格为 {dur} 秒）：{user_prompt}"
             )
-    elif any(k in ar or k in sz for k in ("16:9", "16/9", "landscape", "横屏", "1280x720", "1920x1080")):
+    elif ratio == "16:9":
         if has_ref:
             parts.append(
                 f"{reference_instruction}：生成一个16:9宽屏横屏{gen_word}"
-                f"（时长严格为 {dur} 秒）：{user_prompt}"
+                f"（16:9 widescreen landscape video，时长严格为 {dur} 秒）：{user_prompt}"
             )
         else:
             parts.append(
                 f"全新文生视频创作（纯文本全新生成）：生成一个16:9横屏宽屏视频"
-                f"（时长严格为 {dur} 秒）：{user_prompt}"
+                f"（16:9 widescreen landscape video，时长严格为 {dur} 秒）：{user_prompt}"
             )
     else:
         if has_ref:
@@ -234,6 +344,12 @@ def build_video_prompt(
             )
     if resolution:
         parts.append(f"画质规格：{resolution}")
+    if audio is True:
+        parts.append("原生音画同步：包含自然环境音、音效或匹配画面的清晰配音")
+    elif audio is False:
+        parts.append("静音无声画面，不要添加任何配音或背景音乐")
+    if negative_prompt and str(negative_prompt).strip():
+        parts.append(f"避免出现：{str(negative_prompt).strip()}")
     if extra:
         parts.append(str(extra))
     return "，".join(parts)

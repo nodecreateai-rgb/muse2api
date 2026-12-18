@@ -33,6 +33,7 @@ services:
       MAX_CONCURRENCY: ${MAX_CONCURRENCY:-8}
       MEDIA_AUTH_REQUIRED: ${MEDIA_AUTH_REQUIRED:-false}
       REWRITE_MEDIA_URLS: ${REWRITE_MEDIA_URLS:-true}
+      PROXY_SCHEDULED_KEEPALIVE: ${PROXY_SCHEDULED_KEEPALIVE:-true}
     volumes:
       # SQLite database (accounts, cards, settings, logs) + generated media files.
       - muse2api-data:/app/data

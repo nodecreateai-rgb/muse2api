@@ -48,6 +48,73 @@ def cookie_header_from_dict(cookies: dict[str, str]) -> str:
     return "; ".join(f"{k}={v}" for k, v in (cookies or {}).items() if v)
 
 
+def parse_set_cookie_headers(
+    raw_headers: Any, *, now_ts: float | None = None
+) -> tuple[dict[str, str], set[str], dict[str, int]]:
+    """Parse Set-Cookie headers in order -> (updates, deleted_names, expires_unix).
+
+    Handles Max-Age=0 / past Expires deletions followed by new Set-Cookie values
+    (e.g. Muse clearing host-only hatch_vml before writing Domain=.muse.ai).
+    """
+    import datetime as _dt
+    import email.utils as _eu
+    import re as _re
+
+    now = float(now_ts if now_ts is not None else time.time())
+    updates: dict[str, str] = {}
+    deleted: set[str] = set()
+    exps: dict[str, int] = {}
+
+    for raw in raw_headers or ():
+        text = str(raw or "")
+        parts = text.split(";")
+        first = parts[0]
+        if "=" not in first:
+            continue
+        name, val = first.split("=", 1)
+        name = name.strip()
+        val = val.strip()
+        if not name:
+            continue
+        attrs = ";".join(parts[1:])
+        max_age_m = _re.search(r"(?:^|;)\s*max-age\s*=\s*(-?\d+)", attrs, _re.I)
+        exp_m = _re.search(r"(?:^|;)\s*expires\s*=\s*([^;]+)", attrs, _re.I)
+
+        is_del = False
+        exp_val: int | None = None
+        if max_age_m:
+            age = int(max_age_m.group(1))
+            if age <= 0:
+                is_del = True
+            else:
+                exp_val = int(now) + age
+        elif exp_m:
+            try:
+                dt = _eu.parsedate_to_datetime(exp_m.group(1).strip())
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=_dt.timezone.utc)
+                ts = int(dt.timestamp())
+                if ts <= int(now):
+                    is_del = True
+                else:
+                    exp_val = ts
+            except Exception:
+                pass
+
+        if is_del or not val:
+            updates.pop(name, None)
+            exps.pop(name, None)
+            deleted.add(name)
+            continue
+
+        deleted.discard(name)
+        updates[name] = val
+        if exp_val and exp_val > 0:
+            exps[name] = exp_val
+
+    return updates, deleted, exps
+
+
 def account_expiry(cookies_exp: dict | None, base_ts: int | None = None) -> int | None:
     """Pick account expires_at from *real* Cookie expires only.
 
@@ -103,6 +170,82 @@ def _fp_obj(raw: str | None) -> Any:
         return raw
 
 
+def _can_relogin_flags(row: dict[str, Any], secrets: dict[str, Any]) -> tuple[bool, bool]:
+    """Return (has_password, can_relogin) without decrypting mail secrets."""
+    has_pwd = bool(secrets.get("password"))
+    email = str(row.get("email") or "").strip()
+    if not email and row.get("label") and "@" in str(row.get("label")):
+        email = str(row.get("label")).strip()
+    if has_pwd and email:
+        return True, True
+    sid = str(row.get("signup_item_id") or "").strip()
+    mail_ready = False
+    try:
+        with get_db() as conn:
+            if not has_pwd:
+                meta = conn.execute(
+                    "SELECT password_enc, signup_item_id FROM pool_account_meta WHERE upstream_id=?",
+                    (row["id"],),
+                ).fetchone()
+                if meta:
+                    if meta["password_enc"]:
+                        has_pwd = True
+                    if not sid and meta["signup_item_id"]:
+                        sid = str(meta["signup_item_id"]).strip()
+            if sid:
+                srow = conn.execute(
+                    "SELECT email, mail_ready FROM signup_items WHERE id=?", (sid,)
+                ).fetchone()
+                if srow:
+                    if not email and srow["email"]:
+                        email = str(srow["email"]).strip()
+                    mail_ready = bool(srow["mail_ready"])
+            if not mail_ready and email:
+                srow = conn.execute(
+                    "SELECT mail_ready FROM signup_items WHERE lower(email)=lower(?) AND mail_ready=1 LIMIT 1",
+                    (email,),
+                ).fetchone()
+                if srow:
+                    mail_ready = True
+    except Exception:
+        pass
+    return has_pwd, bool(email and (has_pwd or mail_ready))
+
+
+def is_quota_exhausted(quota_raw: Any) -> bool:
+    """Return True when weekly quota is >= 100% used and no bonus/topup balance remains."""
+    if not quota_raw:
+        return False
+    if isinstance(quota_raw, str):
+        try:
+            quota = json.loads(quota_raw)
+        except json.JSONDecodeError:
+            return False
+    else:
+        quota = quota_raw
+    if not isinstance(quota, dict):
+        return False
+    if quota.get("exhausted") is True:
+        return True
+
+    weekly = quota.get("weekly_used_pct")
+    if weekly is None:
+        weekly = quota.get("weekly_pct")
+    if not isinstance(weekly, (int, float)) or float(weekly) < 100.0:
+        return False
+
+    extra = quota.get("extra_used_pct")
+    if extra is None:
+        extra = quota.get("extra_pct")
+    if isinstance(extra, (int, float)) and float(extra) < 100.0:
+        return False
+
+    bal = quota.get("topup_balance")
+    if isinstance(bal, (int, float)) and float(bal) > 0:
+        return False
+    return True
+
+
 def _row_to_public(row: dict[str, Any], *, include_secrets: bool = False) -> dict[str, Any]:
     secrets = _decrypt_row_secrets(row) if (include_secrets or True) else {}
     # always need cookie_count; decrypt briefly
@@ -113,10 +256,18 @@ def _row_to_public(row: dict[str, Any], *, include_secrets: bool = False) -> dic
     ok = row.get("ok")
     if ok is not None:
         ok = bool(ok)
+    quota = None
+    if row.get("quota_cache"):
+        try:
+            quota = json.loads(row["quota_cache"])
+        except json.JSONDecodeError:
+            quota = None
     if not enabled:
         status = "disabled"
     elif ok is True and row.get("assigned") == 0:
         status = "pending_vm"
+    elif ok is True and is_quota_exhausted(quota):
+        status = "no_quota"
     elif ok is True:
         status = "ok"
     elif ok is False:
@@ -129,17 +280,12 @@ def _row_to_public(row: dict[str, Any], *, include_secrets: bool = False) -> dic
             proxy = json.loads(row["proxy_json"])
         except json.JSONDecodeError:
             proxy = None
-    quota = None
-    if row.get("quota_cache"):
-        try:
-            quota = json.loads(row["quota_cache"])
-        except json.JSONDecodeError:
-            quota = None
     fp = _fp_obj(row.get("fingerprint_json"))
     email = row.get("email") or ""
     name = row.get("name") or ""
     label = row.get("label") or name or email or row.get("id") or ""
     account = email or label
+    has_pwd, can_relogin = _can_relogin_flags(row, secrets)
     out: dict[str, Any] = {
         "id": row["id"],
         "label": label,
@@ -156,8 +302,11 @@ def _row_to_public(row: dict[str, Any], *, include_secrets: bool = False) -> dic
         "cookie_count": len(cookies),
         "has_cookie": bool(cookies),
         "hasCookie": bool(cookies),
-        "has_password": bool(secrets.get("password")),
+        "has_password": has_pwd,
+        "can_relogin": can_relogin,
         "essential_ok": all(cookies.get(n) for n in ESSENTIAL_COOKIES),
+        "last_error": row.get("last_error") or "",
+        "checkpoint_required": "checkpoint" in str(row.get("last_error") or "").lower(),
         "expires_at": row.get("expires_at"),
         "expires_estimated": not _is_pos((secrets.get("cookies_exp") or {}).get("hatch_vml")),
         "created_at": row.get("created_at"),
@@ -165,7 +314,6 @@ def _row_to_public(row: dict[str, Any], *, include_secrets: bool = False) -> dic
         "last_used_at": row.get("last_used_at"),
         "last_keepalive": row.get("last_keepalive_at"),
         "last_keepalive_at": row.get("last_keepalive_at"),
-        "assigned": bool(row.get("assigned")) if row.get("assigned") is not None else None,
         "checked_at": row.get("checked_at"),
         "use_count": int(row.get("use_count") or 0),
         "quota": quota,
@@ -235,6 +383,8 @@ def pending_assign_ids(*, cooldown_sec: int = 90) -> list[str]:
     for row in list_raw():
         if not row.get("enabled", 1):
             continue
+        if "checkpoint" in str(row.get("last_error") or "").lower():
+            continue
         ok = row.get("ok")
         assigned = row.get("assigned")
         unchecked = ok is None
@@ -257,12 +407,22 @@ def pending_assign_ids(*, cooldown_sec: int = 90) -> list[str]:
 
 
 def stats() -> dict[str, Any]:
-    items = list_public()
+    now = _now_ts()
+    raw_rows = list_raw()
+    items = [_row_to_public(r) for r in raw_rows]
     return {
         "total": len(items),
         "enabled": sum(1 for a in items if a.get("enabled")),
         "ok": sum(1 for a in items if a.get("status") == "ok"),
         "pending_vm": sum(1 for a in items if a.get("status") == "pending_vm"),
+        "no_quota": sum(1 for a in items if a.get("status") == "no_quota"),
+        "cooling": sum(
+            1
+            for r in raw_rows
+            if r.get("enabled", 1)
+            and r.get("cooldown_until")
+            and int(r.get("cooldown_until") or 0) > now
+        ),
         "invalid": sum(1 for a in items if a.get("status") == "invalid"),
         "disabled": sum(1 for a in items if a.get("status") == "disabled"),
         "with_cookie": sum(1 for a in items if a.get("has_cookie")),
@@ -284,12 +444,122 @@ def get_public(aid: str, *, include_secrets: bool = False) -> dict[str, Any] | N
     return _row_to_public(row, include_secrets=include_secrets)
 
 
-def get_password(aid: str) -> str:
+def _resolve_signup_row(
+    aid: str, row: dict[str, Any] | None = None
+) -> dict[str, Any] | None:
+    row = row if row is not None else get(aid)
+    if not row:
+        return None
+    sid = str(row.get("signup_item_id") or "").strip()
+    email = str(row.get("email") or "").strip()
     with get_db() as conn:
-        row = conn.execute("SELECT * FROM pool_accounts WHERE id=?", (aid,)).fetchone()
+        if not sid:
+            meta = conn.execute(
+                "SELECT signup_item_id, email FROM pool_account_meta WHERE upstream_id=?",
+                (aid,),
+            ).fetchone()
+            if meta:
+                sid = str(meta["signup_item_id"] or "").strip()
+                if not email:
+                    email = str(meta["email"] or "").strip()
+        if sid:
+            srow = conn.execute(
+                "SELECT * FROM signup_items WHERE id=?", (sid,)
+            ).fetchone()
+            if srow:
+                return dict(srow)
+        srow = conn.execute(
+            "SELECT * FROM signup_items WHERE upstream_account_id=? ORDER BY updated_at DESC LIMIT 1",
+            (aid,),
+        ).fetchone()
+        if srow:
+            return dict(srow)
+        if email:
+            srow = conn.execute(
+                "SELECT * FROM signup_items WHERE lower(email)=lower(?) ORDER BY mail_ready DESC, updated_at DESC LIMIT 1",
+                (email,),
+            ).fetchone()
+            if srow:
+                return dict(srow)
+    return None
+
+
+def get_password(aid: str) -> str:
+    row = get(aid)
     if not row:
         return ""
-    return str(_decrypt_row_secrets(dict(row)).get("password") or "")
+    pwd = str(_decrypt_row_secrets(row).get("password") or "")
+    if pwd:
+        return pwd
+    with get_db() as conn:
+        meta = conn.execute(
+            "SELECT password_enc FROM pool_account_meta WHERE upstream_id=?", (aid,)
+        ).fetchone()
+    if meta and meta["password_enc"]:
+        pwd = str((decrypt_dict(meta["password_enc"]) or {}).get("muse_login_password") or "")
+        if pwd:
+            return pwd
+    srow = _resolve_signup_row(aid, row)
+    if srow and srow.get("secret_enc"):
+        pwd = str((decrypt_dict(srow["secret_enc"]) or {}).get("muse_login_password") or "")
+        if pwd:
+            return pwd
+    return ""
+
+
+def get_login_material(aid: str) -> dict[str, Any]:
+    """Resolve email, password, linked signup_item_id, mail_secret, fingerprint, proxy."""
+    row = get(aid) or {}
+    email = str(row.get("email") or "").strip()
+    pwd = get_password(aid)
+    fp = _fp_obj(row.get("fingerprint_json"))
+    with get_db() as conn:
+        meta = conn.execute(
+            "SELECT * FROM pool_account_meta WHERE upstream_id=?", (aid,)
+        ).fetchone()
+    if meta:
+        if not email:
+            email = str(meta["email"] or "").strip()
+        if fp is None and meta["fingerprint_json"]:
+            fp = _fp_obj(meta["fingerprint_json"])
+    srow = _resolve_signup_row(aid, row) if row else None
+    signup_item_id = None
+    mail_secret: dict[str, Any] = {}
+    mail_ready = False
+    region = "US"
+    if srow:
+        signup_item_id = str(srow.get("id") or "") or None
+        if not email:
+            email = str(srow.get("email") or "").strip()
+        region = str(srow.get("region") or "US")
+        mail_secret = decrypt_dict(srow.get("secret_enc")) or {}
+        if not pwd:
+            pwd = str(mail_secret.get("muse_login_password") or "")
+        mail_ready = bool(
+            email
+            and (
+                (mail_secret.get("client_id") and mail_secret.get("refresh_token"))
+                or mail_secret.get("password")
+            )
+        )
+        if fp is None and srow.get("csrf_meta_enc"):
+            smeta = decrypt_dict(srow.get("csrf_meta_enc")) or {}
+            if isinstance(smeta.get("fingerprint"), dict):
+                fp = smeta["fingerprint"]
+    if not email and row.get("label") and "@" in str(row.get("label")):
+        email = str(row["label"]).strip()
+    return {
+        "account_id": aid,
+        "email": email,
+        "password": pwd,
+        "signup_item_id": signup_item_id,
+        "mail_secret": mail_secret,
+        "mail_ready": mail_ready,
+        "can_relogin": bool(email and (pwd or mail_ready)),
+        "fingerprint": fp if isinstance(fp, dict) else None,
+        "proxy": get_proxy(aid),
+        "region": region,
+    }
 
 
 def get_proxy(aid: str) -> dict | None:
@@ -457,6 +727,7 @@ def update(
     bump_use: bool = False,
     checked: bool = False,
     expires_at: int | None = None,
+    last_error: str | None = None,
 ) -> dict[str, Any] | None:
     row = get(aid)
     if not row:
@@ -478,14 +749,23 @@ def update(
     if ok is not None:
         fields["ok"] = 1 if ok else 0
         assigned_flag = fields.get("assigned", row.get("assigned"))
+        cur_quota = quota if quota is not None else row.get("quota_cache")
         if not ok:
             fields["status"] = "invalid"
         elif assigned_flag == 0:
             fields["status"] = "pending_vm"
+        elif is_quota_exhausted(cur_quota):
+            fields["status"] = "no_quota"
         else:
             fields["status"] = "ok"
+        if ok and last_error is None:
+            fields["last_error"] = None
+    if last_error is not None:
+        fields["last_error"] = last_error or None
     if quota is not None:
         fields["quota_cache"] = json.dumps(quota, ensure_ascii=False)
+        if "status" not in fields and row.get("ok") in (1, True) and row.get("assigned") != 0:
+            fields["status"] = "no_quota" if is_quota_exhausted(quota) else "ok"
     if proxy is not None:
         fields["proxy_json"] = json.dumps(proxy, ensure_ascii=False)
     if password is not None:
@@ -497,7 +777,16 @@ def update(
         new_cookies = dict(cookies) if cookies is not None else cur_cookies
         if cookie_header is not None:
             new_cookies = parse_cookie_header(cookie_header)
-        new_exp = dict(cookies_exp) if cookies_exp is not None else cur_exp
+        if cookies_exp is not None:
+            new_exp = {k: int(v) for k, v in cookies_exp.items() if _is_pos(v)}
+        elif cookie_header is not None:
+            new_exp = {}
+        else:
+            new_exp = {
+                k: int(v)
+                for k, v in cur_exp.items()
+                if _is_pos(v) and k in new_cookies and new_cookies[k] == cur_cookies.get(k)
+            }
         if not any(new_cookies.get(n) for n in ESSENTIAL_COOKIES):
             raise ValueError("missing_essential_cookie:hatch_sess")
         fields["cookie_enc"] = _encrypt_cookies(new_cookies, new_exp)
@@ -620,6 +909,34 @@ def reset_408(aid: str) -> None:
         )
 
 
+def mark_quota_exhausted(aid: str, reason: str = "") -> dict[str, Any] | None:
+    """Mark an account's cached quota as exhausted and reflect status='no_quota'."""
+    if not aid:
+        return None
+    row = get(aid)
+    if not row:
+        return None
+    cur: dict[str, Any] = {}
+    if row.get("quota_cache"):
+        try:
+            parsed = json.loads(row["quota_cache"])
+            if isinstance(parsed, dict):
+                cur = parsed
+        except json.JSONDecodeError:
+            cur = {}
+    cur["found"] = True
+    cur["exhausted"] = True
+    cur.setdefault("plan", cur.get("plan") or "Unknown")
+    if cur.get("weekly_used_pct") is None:
+        cur["weekly_used_pct"] = 100
+    cur["weekly_pct"] = cur.get("weekly_used_pct")
+    cur["checked_at"] = time.time()
+    if reason:
+        cur["exhausted_reason"] = str(reason)[:200]
+    err_msg = str(reason or "额度已用尽")[:300]
+    return update(aid, quota=cur, checked=True, last_error=err_msg)
+
+
 def pick_account(
     *,
     preferred_id: str | None = None,
@@ -643,6 +960,8 @@ def pick_account(
         if not r.get("enabled", 1):
             return False
         if r.get("assigned") == 0:
+            return False
+        if is_quota_exhausted(r.get("quota_cache")):
             return False
         cd = r.get("cooldown_until")
         if cd and int(cd) > now:

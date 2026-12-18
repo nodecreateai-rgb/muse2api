@@ -161,8 +161,14 @@ def _imap_connect(email_addr: str, secret: dict[str, Any], access: str | None):
     if not host:
         raise MailError("无法确定 IMAP 服务器")
     port = int(secret.get("imap_port") or 993)
+    timeout_sec = float(secret.get("imap_timeout") or 20.0)
     try:
-        conn = imaplib.IMAP4_SSL(host, port, ssl_context=ssl.create_default_context())
+        conn = imaplib.IMAP4_SSL(
+            host,
+            port,
+            ssl_context=ssl.create_default_context(),
+            timeout=timeout_sec,
+        )
     except (OSError, imaplib.IMAP4.error) as exc:
         raise MailError(f"IMAP 连接失败 {host}:{port}: {exc}") from exc
     try:
@@ -393,11 +399,46 @@ async def _graph_get(email_addr: str, access: str, msg_id: str) -> MailMessage:
 # --------------------------------------------------------------------------- #
 # public API
 # --------------------------------------------------------------------------- #
-async def _access_token(secret: dict[str, Any]) -> tuple[str | None, str | None]:
+# Short-lived in-memory access token cache keyed by (client_id, refresh_token).
+# Prevents consecutive list_messages/get_message/wait_for_code calls from
+# consuming a single-use Microsoft refresh_token twice before the caller saves it.
+_ACCESS_CACHE: dict[tuple[str, str], tuple[str, str, float]] = {}
+
+
+def _cache_put(client_id: str, old_refresh: str, access: str, rotated: str) -> None:
+    exp = time.monotonic() + 45 * 60
+    if len(_ACCESS_CACHE) > 256:
+        now = time.monotonic()
+        for k in [k for k, (_, _, e) in _ACCESS_CACHE.items() if e <= now]:
+            _ACCESS_CACHE.pop(k, None)
+    _ACCESS_CACHE[(client_id, old_refresh)] = (access, rotated, exp)
+    if rotated and rotated != old_refresh:
+        _ACCESS_CACHE[(client_id, rotated)] = (access, rotated, exp)
+
+
+def _cache_pop(client_id: str, refresh: str) -> None:
+    entry = _ACCESS_CACHE.pop((client_id, refresh), None)
+    if entry and entry[1]:
+        _ACCESS_CACHE.pop((client_id, entry[1]), None)
+
+
+async def _access_token(
+    secret: dict[str, Any], *, force_refresh: bool = False
+) -> tuple[str | None, str | None]:
     """Best-effort access token; None means 'use the plain password'."""
-    if str(secret.get("refresh_token") or "").strip() and str(secret.get("client_id") or "").strip():
+    client_id = str(secret.get("client_id") or "").strip()
+    refresh = str(secret.get("refresh_token") or "").strip()
+    if refresh and client_id:
+        key = (client_id, refresh)
+        if not force_refresh:
+            cached = _ACCESS_CACHE.get(key)
+            if cached and cached[2] > time.monotonic():
+                return cached[0], cached[1]
+        else:
+            _cache_pop(client_id, refresh)
         try:
             token, rotated = await refresh_access_token(secret)
+            _cache_put(client_id, refresh, token, rotated)
             return token, rotated
         except MailError as exc:
             logger.info("mail refresh failed: %s", exc)
@@ -410,16 +451,24 @@ async def list_messages(
     """List newest mail. Returns ``(messages, rotated_refresh_token)``."""
     access, rotated = await _access_token(secret)
     errs: list[str] = []
-    try:
-        msgs = await asyncio.to_thread(_imap_list, email_addr, secret, access, limit)
-        return msgs, rotated
-    except MailError as exc:
-        errs.append(str(exc))
-    if access:
+    for attempt in range(2):
         try:
-            return await _graph_list(email_addr, access, limit), rotated
+            msgs = await asyncio.to_thread(_imap_list, email_addr, secret, access, limit)
+            return msgs, rotated
         except MailError as exc:
             errs.append(str(exc))
+        if access:
+            try:
+                return await _graph_list(email_addr, access, limit), rotated
+            except MailError as exc:
+                errs.append(str(exc))
+        if attempt == 0 and access and secret.get("refresh_token"):
+            access, rotated2 = await _access_token(secret, force_refresh=True)
+            if rotated2:
+                rotated = rotated2
+            if access:
+                continue
+        break
     raise MailError("；".join(errs) or "收件失败")
 
 
@@ -471,33 +520,35 @@ async def wait_for_code(
     mail so a stale code from a previous attempt is never reused.
     """
     deadline = time.time() + max(0.0, timeout)
+    working_secret = dict(secret or {})
     rotated_out: str | None = None
     hints = tuple(h.lower() for h in sender_hints)
-    first = True
     while True:
         try:
-            msgs, rotated = await list_messages(email_addr, secret, limit=10)
+            msgs, rotated = await list_messages(email_addr, working_secret, limit=10)
             if rotated:
                 rotated_out = rotated
+                working_secret["refresh_token"] = rotated
             for msg in msgs:
-                if since_ts and msg.received_at and msg.received_at + 5 < since_ts:
+                if since_ts and msg.received_at and msg.received_at + 15 < since_ts:
                     continue
                 haystack = f"{msg.subject} {msg.sender}".lower()
                 if hints and not any(h in haystack for h in hints):
                     continue
                 detail = msg
-                if not (msg.text or msg.html):
-                    try:
-                        detail = await get_message(email_addr, secret, msg.id)
-                    except MailError:
-                        continue
                 body = f"{detail.text} {html_to_text(detail.html)}"
                 code = extract_code(f"{detail.subject}\n{body}", lengths=lengths)
+                if not code and not detail.html:
+                    try:
+                        detail = await get_message(email_addr, working_secret, msg.id)
+                        body = f"{detail.text} {html_to_text(detail.html)}"
+                        code = extract_code(f"{detail.subject}\n{body}", lengths=lengths)
+                    except MailError:
+                        continue
                 if code:
                     return code, rotated_out
         except MailError as exc:
             logger.info("mail poll failed: %s", exc)
         if time.time() >= deadline:
             return None, rotated_out
-        first = False
         await asyncio.sleep(max(1.0, interval))
