@@ -221,12 +221,13 @@ input[type=checkbox]{width:15px;height:15px;accent-color:var(--accent);cursor:po
 @media(max-width:900px){.gcols{grid-template-columns:1fr}.kv-row{grid-template-columns:repeat(2,1fr)}}
 
 /* generate page — fill viewport height */
-.main.gen-fill{display:flex;flex-direction:column;height:100vh;min-height:100vh;padding-bottom:22px;overflow:hidden}
+.main.gen-fill{display:flex;flex-direction:column;height:100vh;height:100dvh;min-height:0;padding-bottom:22px;overflow:hidden}
 .main.gen-fill .page-head{flex-shrink:0}
-.main.gen-fill .split.gen{flex:1;min-height:0;align-items:stretch}
+.main.gen-fill .split.gen{flex:1;min-height:0;align-items:stretch;grid-template-rows:minmax(0,1fr)}
 .split.gen{grid-template-columns:420px minmax(0,1fr)}
-.split.gen>.card{margin-bottom:0;min-height:0;display:flex;flex-direction:column;overflow:hidden}
-.genform{overflow-y:auto;overscroll-behavior:contain;-webkit-overflow-scrolling:touch}
+.split.gen>.card{margin-bottom:0;min-height:0;display:flex;flex-direction:column}
+.split.gen>.card.gengallery{overflow:hidden}
+.split.gen>.card.genform{display:block;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;padding-bottom:20px;scrollbar-gutter:stable}
 .gengallery .card-h{flex-shrink:0}
 .gengallery .jobs{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;align-content:start;-webkit-overflow-scrolling:touch}
 .genform .muted{color:var(--muted);margin-left:4px}
@@ -256,10 +257,10 @@ input[type=checkbox]{width:15px;height:15px;accent-color:var(--accent);cursor:po
 .adv textarea{margin-bottom:12px;min-height:84px;word-break:break-all}
 .gen-go{margin-top:16px;height:42px;font-size:14px;font-weight:600}
 @media(max-width:1100px){
-  .split.gen{grid-template-columns:1fr}
+  .split.gen{grid-template-columns:1fr;grid-template-rows:auto}
   .main.gen-fill{height:auto;min-height:100vh;overflow:visible;padding-bottom:76px}
-  .main.gen-fill .split.gen{flex:none;min-height:0}
-  .split.gen>.card{overflow:visible}
+  .main.gen-fill .split.gen{flex:none;min-height:0;grid-template-rows:auto}
+  .split.gen>.card,.split.gen>.card.genform,.split.gen>.card.gengallery{overflow:visible}
   .genform,.gengallery .jobs{overflow:visible}
   .gengallery{min-height:360px}
 }

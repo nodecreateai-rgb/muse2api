@@ -382,7 +382,10 @@ class MuseV2ModelsTests(unittest.TestCase):
         ):
             self.assertIn(needle, js_text, f"missing {needle} in static/app.js")
         self.assertIn("repeat(5,1fr)", css_text)
-        self.assertIn("20261218a", html_text)
+        self.assertIn(".split.gen>.card.genform{display:block;overflow-y:auto;", css_text)
+        self.assertNotIn(".split.gen>.card{margin-bottom:0;min-height:0;display:flex;flex-direction:column;overflow:hidden}", css_text)
+        self.assertIn("grid-template-rows:minmax(0,1fr)", css_text)
+        self.assertIn("20261219a", html_text)
 
 
 if __name__ == "__main__":
