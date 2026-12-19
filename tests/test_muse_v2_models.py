@@ -378,9 +378,15 @@ class MuseV2ModelsTests(unittest.TestCase):
             "@Image",
             "tfmt",
             "tinst",
+            "tinst_preset",
+            "renderVoices",
+            "getVoiceVal",
+            "optgroup",
             "tprev",
         ):
             self.assertIn(needle, js_text, f"missing {needle} in static/app.js")
+        self.assertNotIn('<datalist id="tvoices">', js_text)
+        self.assertIn("20261219b", html_text)
         self.assertIn("repeat(5,1fr)", css_text)
         self.assertIn(".split.gen>.card.genform{display:block;overflow-y:auto;", css_text)
         self.assertNotIn(".split.gen>.card{margin-bottom:0;min-height:0;display:flex;flex-direction:column;overflow:hidden}", css_text)

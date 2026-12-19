@@ -655,14 +655,30 @@ async function pageGenerate() {
 
       <div id="abox" class="hidden">
         <div class="row2">
-          <div><label class="f">音色（voice）</label><div style="display:flex;gap:6px"><input type="text" id="tvoice" value="alloy" placeholder="alloy / nova / ID / 音色名" list="tvoices" /><button type="button" class="btn" id="tprev" title="试听所选音色">试听</button></div><datalist id="tvoices"><option value="alloy"><option value="echo"><option value="fable"><option value="onyx"><option value="nova"><option value="shimmer"></datalist></div>
-          <div><label class="f">语种（language）</label><select id="tlang"><option value="">自动（随音色）</option><option value="zh">中文 (zh)</option><option value="en">English (en)</option><option value="ja">日本語 (ja)</option><option value="ko">한국어 (ko)</option><option value="vi">Tiếng Việt (vi)</option><option value="fr">Français (fr)</option><option value="de">Deutsch (de)</option><option value="es">Español (es)</option></select></div>
+          <div><label class="f">音色（voice） <span class="muted" id="tvoicecnt"></span></label><div style="display:flex;gap:6px"><select id="tvoice" style="flex:1;min-width:0"></select><button type="button" class="btn" id="tprev" style="flex:none" title="试听所选音色">试听</button></div><input type="text" id="tvoice_custom" class="hidden" style="margin-top:6px" placeholder="输入自定义音色 ID 或名称（如 avocado_v2:...）" /></div>
+          <div><label class="f">语种（language）</label><select id="tlang"><option value="">自动（随音色）</option><option value="zh">中文 (zh)</option><option value="en">English (en)</option><option value="ja">日本語 (ja)</option><option value="ko">한국어 (ko)</option><option value="vi">Tiếng Việt (vi)</option><option value="de">Deutsch (de)</option><option value="fr">Français (fr)</option><option value="es">Español (es)</option></select></div>
         </div>
         <div class="row2">
           <div><label class="f">语速（speed）</label><input type="number" id="tspeed" value="1.0" min="0.25" max="4.0" step="0.05" /></div>
           <div><label class="f">格式（format）</label><select id="tfmt"><option value="mp3">MP3</option><option value="wav">WAV (PCM16)</option><option value="opus">OPUS</option><option value="flac">FLAC</option><option value="aac">AAC</option></select></div>
         </div>
-        <label class="f">风格/语气指令（instructions，可选）</label><input type="text" id="tinst" placeholder="例如：温暖柔和、放慢语速、新闻播报感" />
+        <label class="f">风格/语气指令（instructions，可下拉选预设或自由输入）</label>
+        <select id="tinst_preset" style="margin-bottom:6px">
+          <option value="">自定义 / 无预设</option>
+          <option value="自然亲切，像日常朋友聊天一样轻松流畅">自然亲切（日常聊天）</option>
+          <option value="温暖柔和，语速舒缓，富有治愈感和亲和力">温暖柔和（治愈舒缓）</option>
+          <option value="专业清晰，咬字标准，新闻播报口吻，节奏稳健">新闻播报（专业清晰）</option>
+          <option value="沉稳低沉，纪录片旁白感，富有画面感和层次">沉稳旁白（纪录片）</option>
+          <option value="轻快活泼，充满活力，语调上扬有感染力">轻快活泼（元气感染）</option>
+          <option value="热情激动，适合短视频开场、带货或高燃解说">热情激动（解说/带货）</option>
+          <option value="温柔低语，贴近耳畔，轻声细语，安静舒缓">温柔低语（轻声）</option>
+          <option value="生动绘声绘色，像给听众讲故事一样有起伏和停顿">讲故事感（生动起伏）</option>
+          <option value="礼貌耐心，清晰友好，标准客服播报风格">客服礼貌（耐心友好）</option>
+          <option value="严肃正式，语气坚定有力，适合公告或商务演讲">严肃正式（公告/演讲）</option>
+          <option value="幽默轻松，带一点调侃和笑意，口语化自然">幽默轻松（口语调侃）</option>
+          <option value="吐字缓慢清晰，停顿明显，适合教学讲解或外语跟读">缓慢教学（清晰停顿）</option>
+        </select>
+        <input type="text" id="tinst" placeholder="选择上方预设自动填入，或直接输入任意语气/风格要求…" />
         <div id="tprevbox" class="hidden" style="margin-top:8px"></div>
       </div>
 
@@ -837,15 +853,7 @@ async function pageGenerate() {
     $('#refbox').classList.toggle('hidden', !need);
     $('#cntlbl').textContent = grp === 'video' ? '生成数量（视频较慢）' : '生成数量';
     $('#go').textContent = grp === 'audio' ? '合成语音' : (need ? '上传参考素材并生成' : '立即生成');
-    if (grp === 'audio' && $('#tvoices') && $('#tvoices').dataset.loaded !== '1') {
-      $('#tvoices').dataset.loaded = '1';
-      v1api('/v1/audio/voices', { soft: true }).then(r => {
-        if (r && Array.isArray(r.data) && $('#tvoices')) {
-          const opts = ['alloy','echo','fable','onyx','nova','shimmer'].map(x => `<option value="${x}">`).join('');
-          $('#tvoices').innerHTML = opts + r.data.slice(0, 120).map(v => `<option value="${esc(v.id)}">${esc(v.name)} (${esc(v.language)})</option>`).join('');
-        }
-      }).catch(() => {});
-    }
+    if (grp === 'audio') { renderVoices(); loadVoices(); }
     if (!need) REFS.length = 0;
     while (m && REFS.length > m.refImages) REFS.pop();
     if (grp === 'video' && m) {
@@ -856,6 +864,79 @@ async function pageGenerate() {
       if ($('#aud')) $('#aud').value = S.vaudio || '';
     }
     drawRes(); drawQual(); drawAsp(); drawInfo(); drawRefs();
+  }
+  const OPENAI_VOICE_PRESETS = [
+    ['alloy', 'alloy（默认 · MAI_01）'],
+    ['echo', 'echo（MAI_03）'],
+    ['fable', 'fable（isabella）'],
+    ['onyx', 'onyx（magnus）'],
+    ['nova', 'nova（paloma）'],
+    ['shimmer', 'shimmer（lumi）'],
+  ];
+  const VOICE_LANG_ORDER = ['zh', 'en', 'ja', 'ko', 'vi', 'de'];
+  const VOICE_LANG_NAMES = { zh: '中文', en: 'English', ja: '日本語', ko: '한국어', vi: 'Tiếng Việt', de: 'Deutsch', fr: 'Français', es: 'Español', it: 'Italiano', pt: 'Português', ru: 'Русский', th: 'ไทย', id: 'Indonesia', ar: 'العربية', hi: 'हिन्दी' };
+  let VOICE_LIST = [], VOICE_STATE = 'idle';
+  function getVoiceVal() {
+    const sel = $('#tvoice');
+    if (!sel) return 'alloy';
+    if (sel.value === '__custom__') return ($('#tvoice_custom') && $('#tvoice_custom').value.trim()) || 'alloy';
+    return sel.value.trim() || 'alloy';
+  }
+  function syncVoiceCustom() {
+    const sel = $('#tvoice'), inp = $('#tvoice_custom');
+    if (sel && inp) inp.classList.toggle('hidden', sel.value !== '__custom__');
+  }
+  function renderVoices() {
+    const sel = $('#tvoice');
+    if (!sel) return;
+    const prev = sel.value || 'alloy';
+    const lang = ($('#tlang') && $('#tlang').value || '').trim().toLowerCase();
+    const matched = lang ? VOICE_LIST.filter(v => String(v.language || v.tts_lang || '').toLowerCase() === lang) : VOICE_LIST;
+    const list = matched.length ? matched : VOICE_LIST;
+    const presetHtml = `<optgroup label="OpenAI 常用预设">${OPENAI_VOICE_PRESETS.map(([id, label]) => `<option value="${esc(id)}">${esc(label)}</option>`).join('')}</optgroup>`;
+    const byLang = {};
+    for (const v of list) {
+      const code = String(v.language || v.tts_lang || 'other').toLowerCase();
+      (byLang[code] = byLang[code] || []).push(v);
+    }
+    const langCodes = Object.keys(byLang).sort((a, b) => {
+      const ia = VOICE_LANG_ORDER.indexOf(a), ib = VOICE_LANG_ORDER.indexOf(b);
+      if (ia !== -1 || ib !== -1) return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+      return a.localeCompare(b);
+    });
+    const catalogHtml = langCodes.map(code => {
+      const items = byLang[code];
+      const glabel = `${VOICE_LANG_NAMES[code] || code.toUpperCase()} (${code}) · ${items.length}`;
+      const opts = items.map(v => {
+        const g = v.gender === 'F' ? '女' : (v.gender === 'M' ? '男' : (v.gender || ''));
+        const meta = [g, v.tone || '', v.accent && v.accent !== VOICE_LANG_NAMES[code] ? v.accent : ''].filter(Boolean).join(' · ');
+        return `<option value="${esc(v.id)}">${esc(v.name || v.id)}${meta ? ' · ' + esc(meta) : ''}</option>`;
+      }).join('');
+      return `<optgroup label="${esc(glabel)}">${opts}</optgroup>`;
+    }).join('');
+    sel.innerHTML = presetHtml + catalogHtml + '<option value="__custom__">自定义音色 ID / 名称…</option>';
+    if ([...sel.options].some(o => o.value === prev)) sel.value = prev;
+    else sel.value = 'alloy';
+    syncVoiceCustom();
+    const cnt = $('#tvoicecnt');
+    if (cnt) {
+      if (VOICE_STATE === 'loading') cnt.textContent = '加载中…';
+      else if (VOICE_STATE === 'err') cnt.textContent = '加载失败（可切回重试或使用预设）';
+      else if (VOICE_LIST.length && lang && !matched.length) cnt.textContent = `${lang} 暂无专属音色，已显示全部 ${VOICE_LIST.length} 个`;
+      else if (VOICE_LIST.length && lang) cnt.textContent = `${matched.length} 个 ${lang} 音色 + ${OPENAI_VOICE_PRESETS.length} 预设`;
+      else if (VOICE_LIST.length) cnt.textContent = `${VOICE_LIST.length} 个音色 + ${OPENAI_VOICE_PRESETS.length} 预设`;
+      else cnt.textContent = '';
+    }
+  }
+  function loadVoices() {
+    if (VOICE_STATE === 'ok' || VOICE_STATE === 'loading') return;
+    VOICE_STATE = 'loading';
+    renderVoices();
+    v1api('/v1/audio/voices', { soft: true }).then(r => {
+      if (r && Array.isArray(r.data)) { VOICE_LIST = r.data; VOICE_STATE = 'ok'; }
+      else VOICE_STATE = 'err';
+      renderVoices();
+    }).catch(() => { VOICE_STATE = 'err'; renderVoices(); });
   }
   document.querySelectorAll('#mtabs button').forEach(b => b.onclick = () => { S.mode = b.dataset.m; drawAll(); });
   $('#model').onchange = () => { S.model = $('#model').value; drawAll(); };
@@ -868,8 +949,18 @@ async function pageGenerate() {
   $('#go').onclick = submit;
   if ($('#vmode')) $('#vmode').onchange = () => { S.vmode = $('#vmode').value; };
   if ($('#aud')) $('#aud').onchange = () => { S.vaudio = $('#aud').value; };
+  if ($('#tvoice')) $('#tvoice').onchange = syncVoiceCustom;
+  if ($('#tlang')) $('#tlang').onchange = renderVoices;
+  if ($('#tinst_preset')) $('#tinst_preset').onchange = () => {
+    const pv = $('#tinst_preset').value;
+    const ti = $('#tinst');
+    if (!ti) return;
+    if (pv) ti.value = pv;
+    else if ([...$('#tinst_preset').options].some(o => o.value && o.value === ti.value)) ti.value = '';
+    ti.focus();
+  };
   if ($('#tprev')) $('#tprev').onclick = async () => {
-    const v = ($('#tvoice') && $('#tvoice').value.trim()) || 'alloy';
+    const v = getVoiceVal();
     const lang = ($('#tlang') && $('#tlang').value) || '';
     const box = $('#tprevbox');
     try {
@@ -1112,7 +1203,7 @@ async function pageGenerate() {
     const isAud = m.group === 'audio';
     const isVid = m.group === 'video';
     if (isAud) {
-      const voice = ($('#tvoice') && $('#tvoice').value.trim()) || 'alloy';
+      const voice = getVoiceVal();
       const speed = parseFloat(($('#tspeed') && $('#tspeed').value) || '1') || 1.0;
       const lang = ($('#tlang') && $('#tlang').value) || '';
       const fmt = ($('#tfmt') && $('#tfmt').value) || 'mp3';
