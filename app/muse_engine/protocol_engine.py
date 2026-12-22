@@ -8,6 +8,7 @@ import hashlib
 import json
 import mimetypes
 import os
+import re
 import threading
 import time
 import uuid
@@ -256,7 +257,7 @@ def _event_is_ours(
     parent_id = str(payload.get("parent_message_id") or "")
 
     if reply_to and ack_msg_id:
-        if reply_to != ack_msg_id:
+        if reply_to != ack_msg_id and reply_to not in turn_msg_ids:
             return False, True
         if msg_id and name != "message.user":
             turn_msg_ids.add(msg_id)
@@ -274,6 +275,49 @@ def _event_is_ours(
     if not msg_id and not reply_to and not ack_msg_id:
         return True, False
     return False, False
+
+
+_VIDEO_QUOTA_REFUSAL_RE = re.compile(
+    r"(?:生成不了|无法生成|不能生成|先不重复提交|提交也会被拦下|不会重复提交|被拦下|额度已达上限|video\s+limit\s+reached|reached\s+your\s+video\s+limit|cannot\s+generate\s+video)",
+    re.I,
+)
+_ASYNC_MEDIA_ACK_RE = re.compile(
+    r"(?:已(?:经)?开始生成|开始生成|正在生成|正在制作|正在渲染|生成好后|做好后|完成后发|出片后|稍后发你|直接发你|逐一发给你|先发哪个|排队生成|都在生成中|也在生成中|先交付这|"
+    r"\b(?:started|starting|currently)\s+generating\b|\bgenerating\s+now\b|\brendering\s+now\b|\bi(?:'ll|\s+will)\s+send\b|\bonce\s+it(?:'s|\s+is)\s+ready\b|\bwhen\s+it(?:'s|\s+is)\s+ready\b|\bworking\s+on\s+(?:it|your\s+video|the\s+video)\b)",
+    re.I,
+)
+_SOFT_QUOTA_CAVEAT_RE = re.compile(
+    r"(?:如果[^。！？!?\n]{0,12}(?:被挡住|被拦下)|刚才提示达上限|视频额度仍在|排进待补队列|额度恢复后)",
+    re.I,
+)
+
+
+def is_async_media_ack(text: str | None) -> bool:
+    """Return True when the assistant acknowledged starting async media generation."""
+    s = str(text or "").strip()
+    if not s:
+        return False
+    return bool(_ASYNC_MEDIA_ACK_RE.search(s))
+
+
+def has_soft_quota_caveat(text: str | None) -> bool:
+    """Return True when an async ACK warns that video quota might still block it."""
+    s = str(text or "").strip()
+    if not s:
+        return False
+    return bool(_SOFT_QUOTA_CAVEAT_RE.search(s))
+
+
+def is_video_quota_refusal(text: str | None) -> bool:
+    """Return True when the assistant refuses to submit due to rolling video quota limits."""
+    from app.muse_engine.quota_http import looks_like_video_quota_exhausted_text
+
+    s = str(text or "").strip()
+    if not s or not looks_like_video_quota_exhausted_text(s):
+        return False
+    if _VIDEO_QUOTA_REFUSAL_RE.search(s) and not re.search(r"已(?:经)?开始生成|started\s+generating", s, re.I):
+        return True
+    return False
 
 
 def _scoped_transcript_messages(
@@ -545,6 +589,10 @@ class ProtocolEngine:
                 done: dict | None = None
                 done_at: float | None = None
                 presentation_ready = False
+                awaiting_followup_media = False
+                followup_deadline: float | None = None
+                soft_quota_warned = False
+                last_ack_text = ""
 
                 while time.monotonic() < deadline:
                     events = []
@@ -621,6 +669,10 @@ class ProtocolEngine:
                                 name == "delta.message_done"
                                 and expect is not None
                                 and (presentation_ready or bool(candidates))
+                            ) or (
+                                awaiting_followup_media
+                                and expect is not None
+                                and name in ("delta.presentation", "delta.message_done", "delta.tool_done")
                             )
                             if allow_media:
                                 before = len(candidates)
@@ -647,13 +699,37 @@ class ProtocolEngine:
                                 raise MuseGenerationError(
                                     f"Muse generation failed: {status}" + (f" ({txt_err})" if txt_err else "")
                                 )
-                            if ours or (expect is not None and (presentation_ready or candidates)):
+                            if ours or (expect is not None and (presentation_ready or candidates or awaiting_followup_media)):
                                 if status in (None, "completed") or not ours:
-                                    done = payload
-                                    done_at = time.monotonic()
-                                    note("message_done", node_id=node_id, ours=ours)
-                                    if on_progress:
-                                        on_progress(85)
+                                    cur_has_expect = any(
+                                        _resource_kind(c["resource"]) == expect for c in candidates
+                                    ) if expect is not None else False
+                                    cur_text = "".join(text_parts).strip()
+                                    if expect == "video" and not cur_has_expect and is_video_quota_refusal(cur_text):
+                                        snippet = cur_text[:200]
+                                        raise MuseGenerationError(
+                                            f"视频额度已达上限（7天/24h 滚动限制），请等待恢复或切换账号: {snippet}"
+                                        )
+                                    if expect in ("video", "image") and not cur_has_expect and not presentation_ready and is_async_media_ack(cur_text):
+                                        awaiting_followup_media = True
+                                        last_ack_text = cur_text[:200]
+                                        done = None
+                                        done_at = None
+                                        text_parts.clear()
+                                        if has_soft_quota_caveat(cur_text):
+                                            soft_quota_warned = True
+                                            cand_dl = time.monotonic() + 90.0
+                                            followup_deadline = min(deadline, cand_dl) if followup_deadline is None else min(followup_deadline, cand_dl)
+                                        note("async_media_ack", node_id=node_id, soft_quota=soft_quota_warned)
+                                        log("收到异步受理回执，继续等待成品推送")
+                                        if on_progress:
+                                            on_progress(35)
+                                    else:
+                                        done = payload
+                                        done_at = time.monotonic()
+                                        note("message_done", node_id=node_id, ours=ours)
+                                        if on_progress:
+                                            on_progress(85)
                         if name == "delta.message_removed" and ours:
                             raise MuseGenerationError("Muse removed the generation before completion")
 
@@ -775,8 +851,16 @@ class ProtocolEngine:
                                         "timeline": list(timeline or []),
                                     }
                                     return
-                        if done is not None and done_at is not None and time.monotonic() - done_at >= 12:
-                            snippet = "".join(text_parts).strip()[:200]
+                        if awaiting_followup_media and followup_deadline is not None and time.monotonic() >= followup_deadline:
+                            if soft_quota_warned:
+                                raise MuseGenerationError(
+                                    f"视频额度已达上限（7天/24h 滚动限制），请等待恢复或切换账号: {last_ack_text}"
+                                )
+                            raise MuseGenerationError(
+                                f"等待异步 {expect} 成品超时" + (f": {last_ack_text}" if last_ack_text else "")
+                            )
+                        if done is not None and done_at is not None and time.monotonic() - done_at >= 25:
+                            snippet = ("".join(text_parts).strip() or last_ack_text)[:200]
                             raise MuseGenerationError(
                                 f"生成完成但未收到 {expect} 成品" + (f": {snippet}" if snippet else "")
                             )

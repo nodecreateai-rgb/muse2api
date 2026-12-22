@@ -61,12 +61,32 @@ _QUOTA_EXHAUSTED_PATTERNS = (
 )
 
 
+_VIDEO_QUOTA_RE = re.compile(
+    r"(?:"
+    r"视频额度[^。！？!?\n]{0,30}(?:上限|限制|用尽|用完|耗尽|已满|不足|恢复|挡住|拦下|待补)|"
+    r"(?:最近\s*7\s*天|7\s*天|滚动\s*24\s*小时|24\s*小时)[^。！？!?\n]{0,16}(?:上限|额度|限制)|"
+    r"video\s*(?:quota|limit|generation\s*limit)|"
+    r"rolling\s*(?:7[- ]?day|24[- ]?hour)[^.\n]{0,20}(?:limit|quota)|"
+    r"(?:reached|hit|exceeded)\s+(?:your\s+)?(?:daily|weekly|rolling)?\s*video\s*(?:limit|quota)"
+    r")",
+    re.I,
+)
+
+
 def looks_like_quota_exhausted_text(msg: str | None) -> bool:
-    """Detect runtime quota-exhaustion errors from upstream text or error payloads."""
+    """Detect runtime whole-account quota-exhaustion errors from upstream text or error payloads."""
     low = str(msg or "").strip().lower()
     if not low:
         return False
     return any(p in low for p in _QUOTA_EXHAUSTED_PATTERNS)
+
+
+def looks_like_video_quota_exhausted_text(msg: str | None) -> bool:
+    """Detect video-channel rolling 7d/24h quota exhaustion without disabling chat/image."""
+    text = str(msg or "").strip()
+    if not text:
+        return False
+    return bool(_VIDEO_QUOTA_RE.search(text))
 
 
 def _cookies_header(cookies: dict[str, str]) -> str:

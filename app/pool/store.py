@@ -937,6 +937,80 @@ def mark_quota_exhausted(aid: str, reason: str = "") -> dict[str, Any] | None:
     return update(aid, quota=cur, checked=True, last_error=err_msg)
 
 
+def _parse_quota_dict(quota_raw: Any) -> dict[str, Any]:
+    if not quota_raw:
+        return {}
+    if isinstance(quota_raw, str):
+        try:
+            parsed = json.loads(quota_raw)
+            return parsed if isinstance(parsed, dict) else {}
+        except json.JSONDecodeError:
+            return {}
+    return dict(quota_raw) if isinstance(quota_raw, dict) else {}
+
+
+def is_video_cooling(quota_raw: Any, now: float | None = None) -> bool:
+    """Return True when an account is in rolling video-quota cooldown (chat/image still usable)."""
+    q = _parse_quota_dict(quota_raw)
+    until = q.get("video_cooldown_until")
+    if not until:
+        return False
+    try:
+        return float(until) > (time.time() if now is None else now)
+    except (TypeError, ValueError):
+        return False
+
+
+def mark_video_cooldown(aid: str, reason: str = "", minutes: int = 60) -> int:
+    """Put only the video channel into cooldown inside quota_cache JSON (no schema change)."""
+    if not aid:
+        return 0
+    row = get(aid)
+    if not row:
+        return 0
+    cur = _parse_quota_dict(row.get("quota_cache"))
+    until = int(time.time()) + max(1, int(minutes)) * 60
+    cur["video_cooldown_until"] = until
+    if reason:
+        cur["video_cooldown_reason"] = str(reason)[:200]
+    update(aid, quota=cur, last_error=str(reason or "视频额度冷却中")[:300])
+    return until
+
+
+def clear_video_cooldown(aid: str) -> None:
+    if not aid:
+        return
+    row = get(aid)
+    if not row:
+        return
+    cur = _parse_quota_dict(row.get("quota_cache"))
+    if "video_cooldown_until" in cur or "video_cooldown_reason" in cur:
+        cur.pop("video_cooldown_until", None)
+        cur.pop("video_cooldown_reason", None)
+        update(aid, quota=cur)
+
+
+def earliest_video_cooldown() -> int | None:
+    """Return the earliest future video_cooldown_until timestamp across enabled accounts."""
+    now = time.time()
+    best: int | None = None
+    for r in list_raw():
+        if not r.get("enabled", 1) or r.get("assigned") == 0:
+            continue
+        if is_quota_exhausted(r.get("quota_cache")):
+            continue
+        q = _parse_quota_dict(r.get("quota_cache"))
+        until = q.get("video_cooldown_until")
+        if until:
+            try:
+                ts = int(float(until))
+                if ts > now and (best is None or ts < best):
+                    best = ts
+            except (TypeError, ValueError):
+                continue
+    return best
+
+
 def pick_account(
     *,
     preferred_id: str | None = None,
@@ -945,6 +1019,7 @@ def pick_account(
     min_interval_sec: int = 0,
     jitter_pct: int = 0,
     daily_quota: int = 0,
+    channel: str = "",
 ) -> dict[str, Any] | None:
     """Affinity sticky ~15 uses then LRU among enabled+cookie accounts.
 
@@ -962,6 +1037,8 @@ def pick_account(
         if r.get("assigned") == 0:
             return False
         if is_quota_exhausted(r.get("quota_cache")):
+            return False
+        if channel == "video" and is_video_cooling(r.get("quota_cache"), now=now):
             return False
         cd = r.get("cooldown_until")
         if cd and int(cd) > now:

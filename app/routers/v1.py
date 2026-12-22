@@ -47,6 +47,11 @@ def _map_engine_error(exc: Exception):
         raise openai_http_error(409, msg, code="idempotency_conflict") from exc
     if isinstance(exc, MuseGenerationError) and "queue is full" in msg.lower():
         raise openai_http_error(429, msg, code="queue_full") from exc
+    if isinstance(exc, MuseGenerationError):
+        from app.muse_engine.quota_http import looks_like_video_quota_exhausted_text
+
+        if looks_like_video_quota_exhausted_text(msg):
+            raise openai_http_error(429, msg, code="video_quota_exhausted") from exc
     if isinstance(exc, (MuseGenerationError, MuseProxyError)):
         raise openai_http_error(502, msg, code="muse_engine_error") from exc
     raise openai_http_error(502, msg, code="muse_engine_error") from exc

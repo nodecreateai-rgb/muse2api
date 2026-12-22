@@ -231,7 +231,11 @@ def _account_proxy(acc: dict[str, Any]) -> dict | None:
         raise MuseGenerationError(f"Invalid pool proxy: {exc}") from None
 
 
-def _pick(force_rotate: bool = False, exclude_ids: set[str] | None = None) -> dict[str, Any]:
+def _pick(
+    force_rotate: bool = False,
+    exclude_ids: set[str] | None = None,
+    channel: str = "",
+) -> dict[str, Any]:
     global _sticky_id
     cfg = engine_config()
     cap = int(getattr(cfg, "acct_global_daily_cap", 0) or 0)
@@ -256,6 +260,7 @@ def _pick(force_rotate: bool = False, exclude_ids: set[str] | None = None) -> di
                     and warm.get("enabled", 1)
                     and warm.get("assigned") != 0
                     and not pool_store.is_quota_exhausted(warm.get("quota"))
+                    and not (channel == "video" and pool_store.is_video_cooling(warm.get("quota")))
                 ):
                     cd = warm.get("cooldown_until")
                     if not (cd and int(cd) > int(time.time())):
@@ -278,6 +283,7 @@ def _pick(force_rotate: bool = False, exclude_ids: set[str] | None = None) -> di
                     or not warm.get("enabled", 1)
                     or warm.get("assigned") == 0
                     or pool_store.is_quota_exhausted(warm.get("quota"))
+                    or (channel == "video" and pool_store.is_video_cooling(warm.get("quota")))
                 ):
                     continue
                 cd = warm.get("cooldown_until")
@@ -295,8 +301,16 @@ def _pick(force_rotate: bool = False, exclude_ids: set[str] | None = None) -> di
         min_interval_sec=int(getattr(cfg, "acct_min_interval_sec", 0) or 0),
         jitter_pct=int(getattr(cfg, "acct_interval_jitter_pct", 0) or 0),
         daily_quota=int(getattr(cfg, "acct_daily_quota", 0) or 0),
+        channel=channel,
     )
     if not acc:
+        if channel == "video":
+            earliest = pool_store.earliest_video_cooldown()
+            if earliest:
+                mins = max(1, int((earliest - time.time() + 59) // 60))
+                raise MuseGenerationError(
+                    f"当前可用账号均已触发视频额度上限（7天/24h 滚动限制），最早约 {mins} 分钟后重试，或补充新账号"
+                )
         raise MuseGenerationError(EMPTY_POOL_MSG)
     _sticky_id = str(acc["id"])
     return acc
@@ -529,15 +543,22 @@ def _extract_chat_media_inputs(body: dict[str, Any]) -> tuple[str, list[str]]:
     return prompt_text, refs
 
 
-def _note_account_failure(acc_id: str, exc: Exception) -> None:
-    """Apply quota-exhaustion and 403/408 cooldowns without leaking upstream payloads."""
+def _note_account_failure(acc_id: str, exc: Exception, *, expect: str = "") -> None:
+    """Apply quota-exhaustion, video-only cooldown, and 403/408 cooldowns."""
     if not acc_id:
         return
     msg_l = str(exc)
     cfg2 = engine_config()
     try:
-        from app.muse_engine.quota_http import looks_like_quota_exhausted_text
+        from app.muse_engine.quota_http import (
+            looks_like_quota_exhausted_text,
+            looks_like_video_quota_exhausted_text,
+        )
 
+        if expect == "video" and looks_like_video_quota_exhausted_text(msg_l):
+            mins = int(os.environ.get("VIDEO_QUOTA_COOLDOWN_MIN", "60") or 60)
+            pool_store.mark_video_cooldown(acc_id, msg_l, minutes=mins)
+            return
         if looks_like_quota_exhausted_text(msg_l):
             pool_store.mark_quota_exhausted(acc_id, msg_l)
             return
@@ -2296,7 +2317,11 @@ def run_generation(
             else:
                 if len(tried_ids) >= max_attempts:
                     break
-                acc = _pick(force_rotate=attempt > 0, exclude_ids=set(tried_ids))
+                acc = _pick(
+                    force_rotate=attempt > 0,
+                    exclude_ids=set(tried_ids),
+                    **({"channel": "video"} if expect == "video" else {}),
+                )
             aid_cur = str(acc["id"])
             tried_ids.add(aid_cur)
             acc_row = dict(acc)
@@ -2380,7 +2405,7 @@ def run_generation(
                     if isinstance(relog_exc, (MuseAuthError, MuseProxyError, MuseGenerationError)):
                         last_err = relog_exc
                     pool_store.update(aid_fail, ok=False, checked=True, last_error=str(relog_exc)[:300])
-            _note_account_failure(aid_fail, exc)
+            _note_account_failure(aid_fail, exc, expect=expect)
             attempts.append(
                 {
                     "at": int(at0 * 1000),
@@ -2533,8 +2558,11 @@ def queue_image_task(
                 elapsed=round(time.time() - timing["t0"], 1),
             )
             from app.call_log import finish_task_log
+            from app.muse_engine.quota_http import looks_like_video_quota_exhausted_text
 
-            finish_task_log(tid, status=502, error=str(exc))
+            err_s = str(exc)
+            code = 429 if looks_like_video_quota_exhausted_text(err_s) else 502
+            finish_task_log(tid, status=code, error=err_s)
 
     threading.Thread(target=worker, daemon=True).start()
     return JSONResponse(
@@ -2642,8 +2670,11 @@ def queue_video_task(
                 error=str(exc),
             )
             from app.call_log import finish_task_log
+            from app.muse_engine.quota_http import looks_like_video_quota_exhausted_text
 
-            finish_task_log(tid, status=502, error=str(exc))
+            err_s = str(exc)
+            code = 429 if looks_like_video_quota_exhausted_text(err_s) else 502
+            finish_task_log(tid, status=code, error=err_s)
 
     threading.Thread(target=worker, daemon=True).start()
     resp: dict[str, Any] = {
