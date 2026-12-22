@@ -217,7 +217,7 @@ class MuseV2ModelsTests(unittest.TestCase):
 
         vid_calls: list[dict] = []
 
-        def fake_queue_video(*, prompt, api_prompt, reference_images, timeout=None, base_url=None):
+        def fake_queue_video(*, prompt, api_prompt, reference_images, timeout=None, base_url=None, **kwargs):
             vid_calls.append({"prompt": prompt, "api_prompt": api_prompt, "refs": list(reference_images)})
             t = task_store.create_task("video", prompt)
             return {
@@ -386,7 +386,7 @@ class MuseV2ModelsTests(unittest.TestCase):
         ):
             self.assertIn(needle, js_text, f"missing {needle} in static/app.js")
         self.assertNotIn('<datalist id="tvoices">', js_text)
-        self.assertIn("20261219b", html_text)
+        self.assertIn("20261222a", html_text)
         self.assertIn("repeat(5,1fr)", css_text)
         self.assertIn(".split.gen>.card.genform{display:block;overflow-y:auto;", css_text)
         self.assertNotIn(".split.gen>.card{margin-bottom:0;min-height:0;display:flex;flex-direction:column;overflow:hidden}", css_text)

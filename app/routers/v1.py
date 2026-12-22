@@ -177,6 +177,16 @@ async def _parse_media_request(
         "resolution": form.get("resolution"),
         "quality": form.get("quality"),
         "video_mode": form.get("video_mode"),
+        "previous_video_id": (
+            form.get("previous_video_id")
+            or form.get("parent_video_id")
+            or form.get("source_video_id")
+            or form.get("extend_from")
+        ),
+        "concat": any(
+            str(form.get(k) or "").strip().lower() in ("1", "true", "yes", "on")
+            for k in ("concat", "merge", "stitch")
+        ),
         "audio": audio_flag,
         "negative_prompt": form.get("negative_prompt"),
         "response_format": str(form.get("response_format") or "url"),
@@ -792,19 +802,35 @@ async def images_tasks_get(
     return out
 
 
-@router.post("/videos")
-@router.post("/videos/generations")
-async def videos_create(
+def _extract_previous_video_id(parsed: dict[str, Any]) -> str:
+    for key in ("previous_video_id", "parent_video_id", "source_video_id", "extend_from"):
+        val = parsed.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+async def _handle_video_create(
     request: Request,
-    key: str = Depends(require_bearer_key),
+    key: str,
+    *,
+    forced_previous_video_id: str | None = None,
+    log_path: str = "/v1/videos",
 ):
+    from app.muse_engine.engine import MAX_REFERENCE_IMAGES
     from app.muse_engine.model_aliases import resolve_model
     from app.muse_engine.prompts import PromptError, build_video_prompt, reference_kinds, videos_first
-    from app.muse_engine.service import prepare_reference_images, queue_video_task
+    from app.muse_engine.service import (
+        prepare_reference_images,
+        queue_video_task,
+        resolve_video_task_source,
+    )
+    from app.muse_engine.video_concat import parse_bool_flag, should_videos_first
 
     t0 = time.time()
     prompt = ""
     model = "muse-video"
+    base_url = request_public_base(request)
     try:
         parsed, refs_raw = await _parse_media_request(
             request,
@@ -815,10 +841,29 @@ async def videos_create(
         if not prompt:
             raise openai_http_error(400, "prompt required", code="invalid_request")
         model = resolve_model(parsed.get("model"), default="muse-video")
-        refs = await asyncio.to_thread(prepare_reference_images, refs_raw)
-        kinds = reference_kinds(refs)
         video_mode = parsed.get("video_mode")
-        if str(video_mode or "").strip().lower() in ("edit", "restyle", "编辑") and refs:
+        prev_vid = (forced_previous_video_id or "").strip() or _extract_previous_video_id(parsed)
+        concat = any(parse_bool_flag(parsed.get(k)) for k in ("concat", "merge", "stitch"))
+        source_video_path: str | None = None
+        source_video_url: str | None = None
+        if prev_vid:
+            try:
+                src_info = await asyncio.to_thread(
+                    resolve_video_task_source, prev_vid, base_url=base_url
+                )
+            except FileNotFoundError as exc:
+                raise openai_http_error(404, str(exc), code="not_found") from exc
+            source_video_path = src_info["path"]
+            source_video_url = src_info["url"]
+            if not video_mode:
+                video_mode = "extend"
+            if len(refs_raw) >= MAX_REFERENCE_IMAGES:
+                raise PromptError(f"参考素材最多 {MAX_REFERENCE_IMAGES} 个")
+            refs_raw = [src_info["data_uri"]] + [r for r in refs_raw if r != src_info["data_uri"]]
+
+        refs = await asyncio.to_thread(prepare_reference_images, refs_raw) if refs_raw else []
+        kinds = reference_kinds(refs)
+        if should_videos_first(video_mode) and refs:
             refs, kinds = videos_first(refs, kinds)
         raw_audio = parsed.get("audio")
         audio_flag = raw_audio if isinstance(raw_audio, bool) else None
@@ -835,15 +880,27 @@ async def videos_create(
             kinds=kinds,
             ref_count=len(refs),
         )
+        extra_kw: dict[str, Any] = {}
+        if prev_vid:
+            extra_kw["previous_video_id"] = prev_vid
+        if source_video_path:
+            extra_kw["source_video_path"] = source_video_path
+        if source_video_url:
+            extra_kw["source_video_url"] = source_video_url
+        if video_mode:
+            extra_kw["video_mode"] = str(video_mode)
+        if concat:
+            extra_kw["concat"] = True
         out = queue_video_task(
             prompt=prompt,
             api_prompt=api_prompt,
             reference_images=refs,
             timeout=int(parsed["timeout"]) if parsed.get("timeout") else None,
-            base_url=request_public_base(request),
+            base_url=base_url,
+            **extra_kw,
         )
         write_call_log(
-            path="/v1/videos",
+            path=log_path,
             method="POST",
             api_type="video",
             model=model,
@@ -861,7 +918,7 @@ async def videos_create(
         if getattr(exc, "status_code", None):
             raise
         write_call_log(
-            path="/v1/videos",
+            path=log_path,
             method="POST",
             api_type="video",
             model=model,
@@ -873,6 +930,30 @@ async def videos_create(
             prompt_preview=(prompt or "")[:160],
         )
         _map_engine_error(exc)
+
+
+@router.post("/videos")
+@router.post("/videos/generations")
+async def videos_create(
+    request: Request,
+    key: str = Depends(require_bearer_key),
+):
+    return await _handle_video_create(request, key, log_path="/v1/videos")
+
+
+@router.post("/videos/{video_id}/extend")
+@router.post("/videos/generations/{video_id}/extend")
+async def videos_extend(
+    video_id: str,
+    request: Request,
+    key: str = Depends(require_bearer_key),
+):
+    return await _handle_video_create(
+        request,
+        key,
+        forced_previous_video_id=video_id,
+        log_path=f"/v1/videos/{video_id}/extend",
+    )
 
 
 @router.get("/videos/{video_id}/content")

@@ -615,7 +615,7 @@ async function pageGenerate() {
   // mode -> [label, group, needs reference media]
   const MODES = { t2i: ['文生图', 'image', false], i2i: ['图生图', 'image', true], t2v: ['文生视频', 'video', false], i2v: ['图生视频', 'video', true], tts: ['语音合成', 'audio', false] };
   const saved = JSON.parse(localStorage.getItem('gen_sel') || '{}');
-  const S = { mode: MODES[saved.mode] ? saved.mode : 't2i', model: saved.model, res: saved.res, asp: saved.asp, custom: !!saved.custom, cw: saved.cw || 1024, ch: saved.ch || 1024, q: saved.q || 'medium', vmode: saved.vmode || '', vaudio: saved.vaudio || '' };
+  const S = { mode: MODES[saved.mode] ? saved.mode : 't2i', model: saved.model, res: saved.res, asp: saved.asp, custom: !!saved.custom, cw: saved.cw || 1024, ch: saved.ch || 1024, q: saved.q || 'medium', vmode: saved.vmode || '', vaudio: saved.vaudio || '', prevVid: '', prevUrl: '', prevLabel: '', vconcat: true };
   const modelsFor = (mode) => { const [, grp, need] = MODES[mode]; return MODELS.filter(m => m.group === grp && (!need || m.refImages > 0)); };
   const cur = () => byId(S.model);
   const canCustom = (m) => m.id.startsWith('gpt-image');
@@ -690,6 +690,15 @@ async function pageGenerate() {
         <div class="row2">
           <div><label class="f">声音（audio）</label><select id="aud"><option value="">默认（原生音画同步）</option><option value="true">明确开启音画同步</option><option value="false">静音（无声画面）</option></select></div>
           <div><label class="f">附加要求（extra，可选）</label><input type="text" id="extra" placeholder="镜头运动 / 光影说明" /></div>
+        </div>
+        <div id="vextbox" class="hidden" style="margin-top:10px;padding:10px;border:1px dashed var(--line);border-radius:8px;background:#f8faff">
+          <div id="vprevpill" class="hidden" style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;font-size:12px">
+            <span id="vprevtxt" class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span>
+            <button type="button" class="btn" id="vprevclr" style="height:24px;padding:0 8px;font-size:12px;flex:none">取消续接</button>
+          </div>
+          <label class="f" style="margin-top:0">续接上一段视频 ID（previous_video_id，可选）</label>
+          <input type="text" id="vprev" placeholder="粘贴 task_xxx 或点右侧视频「续拍此视频」；留空用上方上传的视频" />
+          <label class="chk" style="margin-top:6px"><input type="checkbox" id="vconcat" checked /> 续拍后自动拼接原视频（ffmpeg 合并为一条长片）</label>
         </div>
       </div>
 
@@ -862,6 +871,7 @@ async function pageGenerate() {
       $('#dur').value = Math.max(4, Math.min(m.duration || 30, isNaN(dval) ? 6 : dval));
       if ($('#vmode')) $('#vmode').value = S.vmode || '';
       if ($('#aud')) $('#aud').value = S.vaudio || '';
+      syncExtendUI();
     }
     drawRes(); drawQual(); drawAsp(); drawInfo(); drawRefs();
   }
@@ -947,7 +957,58 @@ async function pageGenerate() {
   // Bind actions before first paint so a draw crash never leaves 立即生成 dead
   $('#clr').onclick = () => { jobs.length = 0; render(); };
   $('#go').onclick = submit;
-  if ($('#vmode')) $('#vmode').onchange = () => { S.vmode = $('#vmode').value; };
+  function syncExtendUI() {
+    const extBox = $('#vextbox'), pill = $('#vprevpill'), txt = $('#vprevtxt'), inp = $('#vprev'), chk = $('#vconcat');
+    if (!extBox) return;
+    const isExt = S.vmode === 'extend' || !!S.prevVid || !!S.prevUrl;
+    extBox.classList.toggle('hidden', !isExt);
+    if (pill && txt) {
+      const hasSel = !!(S.prevVid || S.prevUrl);
+      pill.classList.toggle('hidden', !hasSel);
+      if (hasSel) txt.textContent = `接续来源：${S.prevLabel || S.prevVid || S.prevUrl}`;
+    }
+    if (inp && document.activeElement !== inp) inp.value = S.prevVid || '';
+    if (chk) chk.checked = S.vconcat !== false;
+  }
+  function startExtendFromJob(j, url) {
+    S.mode = 'i2v';
+    S.vmode = 'extend';
+    S.vconcat = true;
+    const tid = (j && j.taskId && /^task_/.test(j.taskId)) ? j.taskId : '';
+    if (tid) {
+      S.prevVid = tid;
+      S.prevUrl = '';
+      S.prevLabel = tid;
+    } else if (url) {
+      S.prevVid = '';
+      S.prevUrl = absUrl(url);
+      S.prevLabel = String(url).split('/').pop().split('?')[0] || '上一段视频';
+    }
+    drawAll();
+    const pr = $('#prompt');
+    if (pr) {
+      pr.placeholder = '描述接着 @Video1 结尾继续拍的画面、动作与台词…';
+      pr.focus();
+    }
+    const gf = document.querySelector('.genform');
+    if (gf) gf.scrollTop = 0;
+    toast(`已关联续拍来源：${S.prevLabel}`);
+  }
+  if ($('#vmode')) $('#vmode').onchange = () => { S.vmode = $('#vmode').value; syncExtendUI(); };
+  if ($('#vprev')) $('#vprev').oninput = () => {
+    const v = $('#vprev').value.trim();
+    S.prevVid = v;
+    if (v) { S.prevUrl = ''; S.prevLabel = v; if (!S.vmode) { S.vmode = 'extend'; if ($('#vmode')) $('#vmode').value = 'extend'; } }
+    else if (!S.prevUrl) S.prevLabel = '';
+    const pill = $('#vprevpill'), txt = $('#vprevtxt');
+    if (pill && txt) {
+      const hasSel = !!(S.prevVid || S.prevUrl);
+      pill.classList.toggle('hidden', !hasSel);
+      if (hasSel) txt.textContent = `接续来源：${S.prevLabel || S.prevVid || S.prevUrl}`;
+    }
+  };
+  if ($('#vprevclr')) $('#vprevclr').onclick = () => { S.prevVid = ''; S.prevUrl = ''; S.prevLabel = ''; if ($('#vprev')) $('#vprev').value = ''; syncExtendUI(); };
+  if ($('#vconcat')) $('#vconcat').onchange = () => { S.vconcat = !!$('#vconcat').checked; };
   if ($('#aud')) $('#aud').onchange = () => { S.vaudio = $('#aud').value; };
   if ($('#tvoice')) $('#tvoice').onchange = syncVoiceCustom;
   if ($('#tlang')) $('#tlang').onchange = renderVoices;
@@ -1032,6 +1093,11 @@ async function pageGenerate() {
       account: d.account, error: err,
       ms: d.elapsed_ms || (t0 ? performance.now() - t0 : j.ms),
       at: Date.now(), recId: d.record_id || d.task_id || d.id || j.recId,
+      concatenated: d.concatenated != null ? !!d.concatenated : j.concatenated,
+      concatError: d.concat_error || j.concatError || '',
+      segmentUrl: d.segment_url || (d.result && d.result.segment_url) || j.segmentUrl || '',
+      sourceVideoId: d.source_video_id || (d.result && d.result.source_video_id) || j.sourceVideoId || '',
+      durationSec: d.duration_sec || (d.result && d.result.duration_sec) || j.durationSec || null,
     });
   }
   function trimJobs() {
@@ -1075,14 +1141,23 @@ async function pageGenerate() {
           ? `<audio src="${esc(primary)}" controls autoplay style="width:100%;max-width:460px"></audio>`
           : `<img src="${esc(primary)}" alt="" />`);
     const rows = urls.map((u, i) => `<div class="media-link"><code title="${esc(absUrl(u))}">${urls.length > 1 ? (i + 1) + '. ' : ''}${esc(absUrl(u))}</code><button class="btn" data-cp="${i}">复制链接</button><button class="btn" data-dl="${i}">下载</button></div>`).join('');
+    const isDoneVid = !!(primary && j.state !== 'run' && isVideoUrl(primary, j));
+    const extMeta = [];
+    if (j.sourceVideoId) extMeta.push(`接续自 ${j.sourceVideoId}`);
+    if (j.concatenated) extMeta.push(`已自动拼接${j.durationSec ? '（' + j.durationSec + 's）' : ''}`);
+    if (j.concatError) extMeta.push(`拼接未完成（已保留新段）：${j.concatError}`);
+    const segRow = (j.segmentUrl && j.segmentUrl !== primary) ? `<div class="media-link"><span class="hint" style="margin:0;flex:none">新段原片</span><code title="${esc(absUrl(j.segmentUrl))}">${esc(absUrl(j.segmentUrl))}</code><button class="btn" id="dlseg">下载</button></div>` : '';
     const m = modal(`<div class="media-pop">
       <h3>${esc(j.prompt || '任务')}</h3>
       <div class="media-stage">${media}</div>
-      <div class="hint" style="margin:8px 0 0">${esc(j.model || '')}${j.desc ? ' · ' + esc(j.desc) : ''}</div>
+      <div class="hint" style="margin:8px 0 0">${esc(j.model || '')}${j.desc ? ' · ' + esc(j.desc) : ''}${extMeta.length ? ' · ' + esc(extMeta.join(' · ')) : ''}</div>
       ${rows}
-      <div class="foot"><button class="btn primary" id="cl">关闭</button></div>
+      ${segRow}
+      <div class="foot">${isDoneVid ? '<button class="btn" id="extvid">续拍此视频</button>' : ''}<button class="btn primary" id="cl">关闭</button></div>
     </div>`, box => {
       $('#cl', box).onclick = () => box.remove();
+      if ($('#extvid', box)) $('#extvid', box).onclick = () => { box.remove(); startExtendFromJob(j, primary); };
+      if ($('#dlseg', box)) $('#dlseg', box).onclick = () => downloadUrl(j.segmentUrl);
       box.querySelectorAll('[data-cp]').forEach(b => b.onclick = () => copyText(absUrl(urls[+b.dataset.cp])));
       box.querySelectorAll('[data-dl]').forEach(b => b.onclick = () => downloadUrl(urls[+b.dataset.dl]));
     });
@@ -1194,7 +1269,9 @@ async function pageGenerate() {
     if (!prompt) return toast('请输入提示词', true);
     const m = cur(), need = MODES[S.mode][2];
     if (!m) return toast('请选择模型', true);
-    if (need && !REFS.length) return toast('请先添加参考素材（图片 / 视频 / 音频）', true);
+    const prevVid = ($('#vprev') && $('#vprev').value.trim()) || S.prevVid || '';
+    const hasExtSrc = !!(prevVid || S.prevUrl);
+    if (need && !REFS.length && !hasExtSrc) return toast('请先添加参考素材，或填写/选择要续拍的上一段视频', true);
     if (S.custom && (!(S.cw >= 256 && S.cw <= 3840 && S.cw % 16 === 0) || !(S.ch >= 256 && S.ch <= 3840 && S.ch % 16 === 0))) return toast('自定义尺寸需为 16 的倍数，范围 256–3840', true);
     const n = Math.min(8, Math.max(1, parseInt($('#count').value || '1', 10)));
     const ck = $('#ck').value.trim();
@@ -1249,18 +1326,26 @@ async function pageGenerate() {
     const qual = qualOptions(m).length && S.q !== 'medium' ? S.q : '';
     if (qual) base.quality = qual;
     if (ck) base.cookie = ck;
-    if (need) { base.images = REFS.map(r => r.data); }
+    if (need && REFS.length) { base.images = REFS.map(r => r.data); }
     if ($('#neg') && $('#neg').value.trim()) base.negative_prompt = $('#neg').value.trim();
     if (isVid) {
       base.duration = Math.max(4, Math.min(30, parseInt($('#dur').value || '6', 10) || 6));
       if ($('#vmode') && $('#vmode').value) base.video_mode = $('#vmode').value;
+      if (prevVid) {
+        base.previous_video_id = prevVid;
+        if (!base.video_mode) base.video_mode = 'extend';
+      } else if (S.prevUrl) {
+        base.videos = [S.prevUrl];
+        if (!base.video_mode) base.video_mode = 'extend';
+      }
+      if (base.video_mode === 'extend' && $('#vconcat') && $('#vconcat').checked) base.concat = true;
       if ($('#aud') && $('#aud').value === 'true') base.audio = true;
       else if ($('#aud') && $('#aud').value === 'false') base.audio = false;
       if ($('#extra') && $('#extra').value.trim()) base.extra = $('#extra').value.trim();
     }
     const path = isVid ? '/v1/videos' : (need ? '/v1/images/edits' : '/v1/images/tasks');
     const kind = isVid ? 'video' : 'image';
-    const desc = `${S.custom ? S.cw + '×' + S.ch : (S.res ? S.res + ' ' : '') + S.asp}${isVid ? ' · ' + base.duration + 's' : ''}${base.video_mode ? ' · ' + base.video_mode : ''}${qual ? ' ' + qual : ''}${need ? ' · 参考' + REFS.length : ''}`;
+    const desc = `${S.custom ? S.cw + '×' + S.ch : (S.res ? S.res + ' ' : '') + S.asp}${isVid ? ' · ' + base.duration + 's' : ''}${base.video_mode ? ' · ' + base.video_mode : ''}${base.concat ? ' · 拼接' : ''}${qual ? ' ' + qual : ''}${need && (REFS.length || hasExtSrc) ? ' · 参考' + (REFS.length + (hasExtSrc ? 1 : 0)) : ''}`;
     for (let i = 0; i < n; i++) {
       const j = { prompt, model: m.id, desc, state: 'run', at: Date.now(), kind };
       jobs.unshift(j);

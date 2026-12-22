@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import logging
+import mimetypes
+import os
 import threading
 import time
 import uuid
+from pathlib import Path
 from typing import Any, AsyncIterator, Iterator
 
 from app.muse_engine.config import EngineConfig, load_engine_config
@@ -767,6 +771,138 @@ def _parse_timeout(value: Any) -> int | None:
         return None
 
 
+def resolve_video_task_source(
+    task_id: str,
+    *,
+    base_url: str | None = None,
+) -> dict[str, Any]:
+    """Resolve a completed local video task into a reference data URI + file path."""
+    from app.media_rewrite import is_safe_media_name
+    from app.muse_engine import tasks as task_store
+    from app.muse_engine.engine import MAX_REFERENCE_IMAGE_BYTES
+    from app.muse_engine.prompts import PromptError
+
+    tid = (task_id or "").strip()
+    if not tid:
+        raise PromptError("previous_video_id 不能为空")
+    task = task_store.get_task(tid)
+    if not task:
+        raise FileNotFoundError(f"源视频任务不存在: {tid}")
+    if task.get("kind") and task.get("kind") != "video":
+        raise PromptError(f"任务 {tid} 不是视频任务")
+    status = str(task.get("status") or "").lower()
+    if status not in ("completed", "succeeded", "success", "done"):
+        raise PromptError(f"源视频任务 {tid} 尚未完成（当前状态：{status or 'unknown'}）")
+    res = task.get("result") if isinstance(task.get("result"), dict) else {}
+    raw_url = task.get("url") or res.get("url") or ""
+    raw_name = res.get("filename") or Path(str(raw_url).split("?", 1)[0]).name
+    name = str(raw_name or "").strip()
+    if not name or not is_safe_media_name(name):
+        raise FileNotFoundError(f"源视频任务 {tid} 没有可用的视频文件")
+    path = Path(media_path(name))
+    if not path.is_file():
+        raise FileNotFoundError(f"源视频文件不存在: {name}")
+    size = path.stat().st_size
+    if size <= 0:
+        raise FileNotFoundError(f"源视频文件为空: {name}")
+    if size > MAX_REFERENCE_IMAGE_BYTES:
+        raise PromptError(
+            f"源视频超过 {MAX_REFERENCE_IMAGE_BYTES // (1024 * 1024)} MiB 参考素材限制"
+        )
+    mime = mimetypes.guess_type(name)[0] or "video/mp4"
+    if not mime.startswith("video/"):
+        mime = "video/mp4"
+    b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+    return {
+        "task_id": tid,
+        "filename": name,
+        "path": str(path),
+        "url": media_url(name, base_url=base_url),
+        "mime": mime,
+        "data_uri": f"data:{mime};base64,{b64}",
+    }
+
+
+def _apply_video_concat_result(
+    res: dict[str, Any],
+    *,
+    source_video_path: str | None,
+    reference_images: list[str],
+    base_url: str | None,
+    previous_video_id: str | None = None,
+    source_url: str | None = None,
+) -> dict[str, Any]:
+    """Concatenate base video + newly generated clip via ffmpeg; preserve segment on failure."""
+    from app.muse_engine.video_concat import concat_videos, materialize_data_uri_video
+
+    seg_filename = str(res["filename"])
+    seg_path = str(res.get("path") or media_path(seg_filename))
+    seg_url = media_url(seg_filename, base_url=base_url)
+    base_file = source_video_path if (source_video_path and os.path.isfile(source_video_path)) else None
+    temp_base: str | None = None
+    if not base_file:
+        first_vid = next((r for r in reference_images if r.startswith("data:video/")), None)
+        if first_vid:
+            temp_base = materialize_data_uri_video(first_vid, os.path.dirname(seg_path) or engine_config().media_dir)
+            base_file = temp_base
+    if not base_file:
+        return {
+            "url": seg_url,
+            "filename": seg_filename,
+            "bytes": res.get("size"),
+            "kind": res.get("kind"),
+            "path": seg_path,
+            "concatenated": False,
+            "concat_error": "未找到可用于拼接的源视频",
+            "segment_url": seg_url,
+            "segment_filename": seg_filename,
+            "source_video_id": previous_video_id,
+            "source_url": source_url,
+        }
+    merged_name = f"vid_ext_{uuid.uuid4().hex[:12]}.mp4"
+    merged_path = media_path(merged_name)
+    try:
+        info = concat_videos(base_file, seg_path, merged_path)
+        merged_url = media_url(merged_name, base_url=base_url)
+        return {
+            "url": merged_url,
+            "filename": merged_name,
+            "bytes": info.get("size"),
+            "kind": "video",
+            "path": merged_path,
+            "concatenated": True,
+            "concat_mode": info.get("mode"),
+            "duration_sec": info.get("duration"),
+            "width": info.get("width"),
+            "height": info.get("height"),
+            "segment_url": seg_url,
+            "segment_filename": seg_filename,
+            "source_video_id": previous_video_id,
+            "source_url": source_url,
+        }
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("video concat failed, falling back to segment: %s", exc)
+        return {
+            "url": seg_url,
+            "filename": seg_filename,
+            "bytes": res.get("size"),
+            "kind": res.get("kind"),
+            "path": seg_path,
+            "concatenated": False,
+            "concat_error": str(exc),
+            "segment_url": seg_url,
+            "segment_filename": seg_filename,
+            "source_video_id": previous_video_id,
+            "source_url": source_url,
+        }
+    finally:
+        if temp_base:
+            try:
+                os.unlink(temp_base)
+            except OSError:
+                pass
+
+
 async def _chat_media_completion(
     body: dict[str, Any],
     *,
@@ -777,15 +913,39 @@ async def _chat_media_completion(
 ) -> Any:
     from fastapi.responses import StreamingResponse
 
-    from app.muse_engine.prompts import build_image_prompt, build_video_prompt, reference_kinds, videos_first
+    from app.muse_engine.engine import MAX_REFERENCE_IMAGES
+    from app.muse_engine.prompts import PromptError, build_image_prompt, build_video_prompt, reference_kinds, videos_first
+    from app.muse_engine.video_concat import parse_bool_flag, should_videos_first
 
     prompt_text, raw_refs = _extract_chat_media_inputs(body)
+    expect = "video" if resolved_model == "muse-video" else "image"
+    base_url = body.get("_base_url")
+    prev_vid = ""
+    source_video_path: str | None = None
+    source_video_url: str | None = None
+    do_concat = False
+    v_mode = body.get("video_mode")
+    if expect == "video":
+        for k in ("previous_video_id", "parent_video_id", "source_video_id", "extend_from"):
+            val = body.get(k)
+            if isinstance(val, str) and val.strip():
+                prev_vid = val.strip()
+                break
+        if prev_vid:
+            src_info = resolve_video_task_source(prev_vid, base_url=base_url)
+            source_video_path = src_info["path"]
+            source_video_url = src_info["url"]
+            if not v_mode:
+                v_mode = "extend"
+            if len(raw_refs) >= MAX_REFERENCE_IMAGES:
+                raise PromptError(f"参考素材最多 {MAX_REFERENCE_IMAGES} 个")
+            raw_refs = [src_info["data_uri"]] + [r for r in raw_refs if r != src_info["data_uri"]]
+        do_concat = any(parse_bool_flag(body.get(k)) for k in ("concat", "merge", "stitch"))
+
     refs = await asyncio.to_thread(prepare_reference_images, raw_refs) if raw_refs else []
     kinds = reference_kinds(refs)
-    expect = "video" if resolved_model == "muse-video" else "image"
     if expect == "video":
-        v_mode = body.get("video_mode")
-        if str(v_mode or "").strip().lower() in ("edit", "restyle", "编辑") and refs:
+        if should_videos_first(v_mode) and refs:
             refs, kinds = videos_first(refs, kinds)
         aud_val = body.get("audio")
         audio_flag = aud_val if isinstance(aud_val, bool) else None
@@ -817,8 +977,20 @@ async def _chat_media_completion(
         )
         default_timeout = engine_config().image_timeout
 
-    base_url = body.get("_base_url")
     cid = "chatcmpl-" + uuid.uuid4().hex[:12]
+
+    def _finalize_media_url(res: dict[str, Any]) -> str:
+        if expect == "video" and do_concat:
+            merged = _apply_video_concat_result(
+                res,
+                source_video_path=source_video_path,
+                reference_images=refs,
+                base_url=base_url,
+                previous_video_id=prev_vid or None,
+                source_url=source_video_url,
+            )
+            return str(merged["url"])
+        return media_url(res["filename"], base_url=base_url)
 
     if not stream:
         res, _acc = await asyncio.to_thread(
@@ -828,7 +1000,7 @@ async def _chat_media_completion(
             timeout or default_timeout,
             reference_images=refs,
         )
-        m_url = media_url(res["filename"], base_url=base_url)
+        m_url = await asyncio.to_thread(_finalize_media_url, res)
         reply = f"![video]({m_url})" if expect == "video" else f"![image]({m_url})"
         return {
             "id": cid,
@@ -855,7 +1027,7 @@ async def _chat_media_completion(
                 timeout or default_timeout,
                 reference_images=refs,
             )
-            m_url = media_url(res["filename"], base_url=base_url)
+            m_url = await asyncio.to_thread(_finalize_media_url, res)
             reply = f"![video]({m_url})" if expect == "video" else f"![image]({m_url})"
             delta_payload = {
                 "id": cid,
@@ -2385,12 +2557,26 @@ def queue_video_task(
     reference_images: list[str],
     timeout: int | None = None,
     base_url: str | None = None,
+    previous_video_id: str | None = None,
+    source_video_path: str | None = None,
+    source_video_url: str | None = None,
+    video_mode: str | None = None,
+    concat: bool = False,
 ) -> dict[str, Any]:
     from app.muse_engine import tasks as task_store
 
     task = task_store.create_task("video", prompt)
     tid = task["id"]
-    task_store.update_task(tid, api_prompt=api_prompt, progress=10)
+    init_meta: dict[str, Any] = {"api_prompt": api_prompt, "progress": 10}
+    if video_mode:
+        init_meta["video_mode"] = video_mode
+    if previous_video_id:
+        init_meta["source_video_id"] = previous_video_id
+    if source_video_url:
+        init_meta["source_url"] = source_video_url
+    if concat:
+        init_meta["concat"] = True
+    task_store.update_task(tid, **init_meta)
     cfg = engine_config()
     to = timeout or cfg.video_timeout
 
@@ -2405,7 +2591,33 @@ def queue_video_task(
                 reference_images=reference_images,
                 on_progress=lambda p: task_store.update_task(tid, progress=p),
             )
-            vurl = media_url(res["filename"], base_url=base_url)
+            if concat:
+                result_obj = _apply_video_concat_result(
+                    res,
+                    source_video_path=source_video_path,
+                    reference_images=reference_images,
+                    base_url=base_url,
+                    previous_video_id=previous_video_id,
+                    source_url=source_video_url,
+                )
+                vurl = str(result_obj["url"])
+            else:
+                vurl = media_url(res["filename"], base_url=base_url)
+                result_obj = {
+                    "url": vurl,
+                    "filename": res["filename"],
+                    "bytes": res.get("size"),
+                    "kind": res.get("kind"),
+                    "path": res.get("path"),
+                }
+                if previous_video_id:
+                    result_obj["source_video_id"] = previous_video_id
+                if source_video_url:
+                    result_obj["source_url"] = source_video_url
+            extra_done: dict[str, Any] = {}
+            for k in ("concatenated", "concat_mode", "concat_error", "duration_sec", "segment_url", "source_video_id", "source_url"):
+                if k in result_obj and result_obj[k] is not None:
+                    extra_done[k] = result_obj[k]
             task_store.update_task(
                 tid,
                 status="completed",
@@ -2416,13 +2628,8 @@ def queue_video_task(
                 log=res.get("_engine_log"),
                 attempts=res.get("_engine_attempts"),
                 video={"url": vurl},
-                result={
-                    "url": vurl,
-                    "filename": res["filename"],
-                    "bytes": res.get("size"),
-                    "kind": res.get("kind"),
-                    "path": res.get("path"),
-                },
+                result=result_obj,
+                **extra_done,
             )
             from app.call_log import finish_task_log
 
@@ -2439,7 +2646,7 @@ def queue_video_task(
             finish_task_log(tid, status=502, error=str(exc))
 
     threading.Thread(target=worker, daemon=True).start()
-    return {
+    resp: dict[str, Any] = {
         "id": tid,
         "task_id": tid,
         "object": "video.task",
@@ -2447,6 +2654,13 @@ def queue_video_task(
         "progress": 10,
         "created_at": task["created_at"],
     }
+    if video_mode:
+        resp["video_mode"] = video_mode
+    if previous_video_id:
+        resp["source_video_id"] = previous_video_id
+    if concat:
+        resp["concat"] = True
+    return resp
 
 
 def get_image_task_view(task_id: str, *, base_url: str | None = None) -> dict[str, Any] | None:
@@ -2492,7 +2706,12 @@ def get_video_task_view(task_id: str, *, base_url: str | None = None) -> dict[st
     res_obj = out.get("result") if isinstance(out.get("result"), dict) else None
     if res_obj and res_obj.get("filename"):
         vurl = media_url(str(res_obj["filename"]), base_url=base_url)
-        out["result"] = {**res_obj, "url": vurl}
+        updated_res = {**res_obj, "url": vurl}
+        if res_obj.get("segment_filename"):
+            seg_url = media_url(str(res_obj["segment_filename"]), base_url=base_url)
+            updated_res["segment_url"] = seg_url
+            out["segment_url"] = seg_url
+        out["result"] = updated_res
     elif not vurl and res_obj:
         vurl = res_obj.get("url")
     if vurl:
