@@ -292,7 +292,7 @@ class VideoExtendTests(unittest.TestCase):
         html = Path("/root/domiex/muse2api/static/index.html").read_text(encoding="utf-8")
         for needle in ("vextbox", "vprev", "vprevpill", "vconcat", "startExtendFromJob", "extvid", "previous_video_id", "dlseg"):
             self.assertIn(needle, js, f"missing {needle}")
-        self.assertIn("20261222a", html)
+        self.assertIn("20261224a", html)
 
 
 if __name__ == "__main__":

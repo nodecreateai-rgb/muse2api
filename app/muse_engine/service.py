@@ -243,9 +243,10 @@ def _pick(
         raise MuseGenerationError("全号每日上限已到（acct_global_daily_cap），请稍后再试")
     blocked = set(exclude_ids or set())
 
-    # Protocol warm sticky: reuse live Noise worker even inside min_interval.
+    # Protocol warm sticky: reuse live Noise worker for chat/image, but rotate video fairly across pool.
     if (
         engine_backend() == "protocol"
+        and channel != "video"
         and _sticky_id
         and not force_rotate
         and _sticky_id not in blocked
@@ -260,7 +261,6 @@ def _pick(
                     and warm.get("enabled", 1)
                     and warm.get("assigned") != 0
                     and not pool_store.is_quota_exhausted(warm.get("quota"))
-                    and not (channel == "video" and pool_store.is_video_cooling(warm.get("quota")))
                 ):
                     cd = warm.get("cooldown_until")
                     if not (cd and int(cd) > int(time.time())):
@@ -269,8 +269,8 @@ def _pick(
         except Exception:
             pass
 
-    # Prefer any already-warm idle worker (do not wake new accounts).
-    if engine_backend() == "protocol" and not force_rotate:
+    # Prefer any already-warm idle worker for chat/image (video uses fair round-robin in pool_store).
+    if engine_backend() == "protocol" and channel != "video" and not force_rotate:
         try:
             from app.muse_engine.protocol_pool import warm_account_ids
 
@@ -283,7 +283,6 @@ def _pick(
                     or not warm.get("enabled", 1)
                     or warm.get("assigned") == 0
                     or pool_store.is_quota_exhausted(warm.get("quota"))
-                    or (channel == "video" and pool_store.is_video_cooling(warm.get("quota")))
                 ):
                     continue
                 cd = warm.get("cooldown_until")
@@ -305,14 +304,15 @@ def _pick(
     )
     if not acc:
         if channel == "video":
-            earliest = pool_store.earliest_video_cooldown()
+            earliest = pool_store.earliest_video_cooldown(only_if_all_cooling=True)
             if earliest:
                 mins = max(1, int((earliest - time.time() + 59) // 60))
                 raise MuseGenerationError(
-                    f"当前可用账号均已触发视频额度上限（7天/24h 滚动限制），最早约 {mins} 分钟后重试，或补充新账号"
+                    f"当前可用账号均已触发视频额度上限（7天/24h 滚动限制），最早约 {mins} 分钟后重试，或点「解冷却」/ 补充新账号"
                 )
         raise MuseGenerationError(EMPTY_POOL_MSG)
-    _sticky_id = str(acc["id"])
+    if channel != "video":
+        _sticky_id = str(acc["id"])
     return acc
 
 
@@ -551,13 +551,16 @@ def _note_account_failure(acc_id: str, exc: Exception, *, expect: str = "") -> N
     cfg2 = engine_config()
     try:
         from app.muse_engine.quota_http import (
+            is_weekly_video_quota_text,
             looks_like_quota_exhausted_text,
             looks_like_video_quota_exhausted_text,
         )
 
         if expect == "video" and looks_like_video_quota_exhausted_text(msg_l):
-            mins = int(os.environ.get("VIDEO_QUOTA_COOLDOWN_MIN", "60") or 60)
-            pool_store.mark_video_cooldown(acc_id, msg_l, minutes=mins)
+            raw_min = str(os.environ.get("VIDEO_QUOTA_COOLDOWN_MIN") or "").strip()
+            fixed_min = int(raw_min) if raw_min.isdigit() and int(raw_min) > 0 else None
+            mode = "weekly" if is_weekly_video_quota_text(msg_l) else "quota"
+            pool_store.mark_video_cooldown(acc_id, msg_l, minutes=fixed_min, mode=mode)
             return
         if looks_like_quota_exhausted_text(msg_l):
             pool_store.mark_quota_exhausted(acc_id, msg_l)
@@ -935,7 +938,14 @@ async def _chat_media_completion(
     from fastapi.responses import StreamingResponse
 
     from app.muse_engine.engine import MAX_REFERENCE_IMAGES
-    from app.muse_engine.prompts import PromptError, build_image_prompt, build_video_prompt, reference_kinds, videos_first
+    from app.muse_engine.prompts import (
+        PromptError,
+        build_image_prompt,
+        build_video_prompt,
+        default_video_timeout,
+        reference_kinds,
+        videos_first,
+    )
     from app.muse_engine.video_concat import parse_bool_flag, should_videos_first
 
     prompt_text, raw_refs = _extract_chat_media_inputs(body)
@@ -970,9 +980,11 @@ async def _chat_media_completion(
             refs, kinds = videos_first(refs, kinds)
         aud_val = body.get("audio")
         audio_flag = aud_val if isinstance(aud_val, bool) else None
+        raw_dur = body.get("duration") if body.get("duration") is not None else body.get("seconds")
+        req_dur = _parse_timeout(raw_dur)
         api_prompt = build_video_prompt(
             prompt_text,
-            duration=_parse_timeout(body.get("duration")),
+            duration=req_dur,
             size=body.get("size"),
             aspect_ratio=body.get("aspect_ratio"),
             resolution=body.get("resolution"),
@@ -983,7 +995,7 @@ async def _chat_media_completion(
             kinds=kinds,
             ref_count=len(refs),
         )
-        default_timeout = engine_config().video_timeout
+        default_timeout = default_video_timeout(req_dur, engine_config().video_timeout)
     else:
         api_prompt = build_image_prompt(
             prompt_text,
@@ -2190,15 +2202,12 @@ def quota(aid: str, *, auto_relogin: bool = True) -> dict[str, Any]:
                 pool_store.update(aid, proxy=used_proxy)
             except Exception:
                 pass
-        pool_store.update(
+        return pool_store.merge_quota_refresh(
             aid,
-            ok=True,
-            checked=True,
-            quota=q,
+            q,
             cookies=merged_cookies if changed else None,
             cookies_exp=merged_exp if changed else None,
         )
-        return q
     except MuseCheckpointError as cp_exc:
         _mark_checkpoint_invalid(
             aid,
@@ -2219,11 +2228,87 @@ def quota(aid: str, *, auto_relogin: bool = True) -> dict[str, Any]:
             if hasattr(eng, "quota"):
                 try:
                     q = eng.quota(cookies, expires, account_id=aid)
-                    pool_store.update(aid, ok=True, checked=True, quota=q)
-                    return q
+                    return pool_store.merge_quota_refresh(aid, q)
                 except Exception:
                     pass
         raise MuseGenerationError(str(http_exc)) from http_exc
+
+
+def reset_account_vm(aid: str) -> dict[str, Any]:
+    """Reset an account's Muse Hatch VM (POST /api/hatch/replace-vm) to wipe stale agent memory."""
+    from app.muse_engine.quota_http import (
+        fetch_live_session_http,
+        replace_vm_http,
+        sync_vm_selection_best_effort,
+    )
+
+    acc = pool_store.get(aid)
+    if not acc:
+        raise MuseGenerationError("account_not_found")
+    cookies, expires = pool_store.get_cookies(aid)
+    if not cookies or not cookies.get("hatch_sess"):
+        raise MuseAuthError("账号缺少 hatch_sess Cookie")
+    proxy = _account_proxy(acc)
+
+    sess = fetch_live_session_http(cookies, proxy=proxy, timeout=20.0)
+    old_vm_id = str(sess.get("vm_id") or "").strip()
+    if not old_vm_id:
+        raise MuseGenerationError("当前账号尚未分配可用工作区 VM")
+    vm_sel = sess.get("vm_selection") if isinstance(sess.get("vm_selection"), dict) else {}
+    expected_rev = vm_sel.get("revision")
+
+    _drop_protocol_worker_safe(aid)
+    rep = replace_vm_http(
+        cookies,
+        old_vm_id,
+        destination_type="standard",
+        intent="reset",
+        proxy=proxy,
+        timeout=60.0,
+    )
+    new_vm_id = str(rep.get("vmId") or "").strip()
+    new_gw = str(rep.get("gatewayUrl") or "").strip()
+    synced = False
+    if new_vm_id and new_gw:
+        synced = sync_vm_selection_best_effort(
+            cookies,
+            new_vm_id,
+            new_gw,
+            expected_rev if isinstance(expected_rev, int) else None,
+            proxy=proxy,
+            timeout=20.0,
+        )
+
+    vm_state = str(rep.get("vmState") or "")
+    try:
+        renewed, _ = _renew_session_with_proxy_fallback(
+            aid,
+            cookies,
+            expires,
+            proxy=proxy,
+            wake_vm=True,
+            require_assigned=False,
+        )
+        new_cookies = renewed.get("cookies") or cookies
+        new_exp = renewed.get("cookies_exp") or expires
+        pool_store.apply_session_renewal(aid, new_cookies, new_exp, ok=True, assigned=True)
+        vm_state = str((renewed.get("session") or {}).get("vm_state") or vm_state)
+    except Exception as wake_exc:  # noqa: BLE001
+        logger.warning("post-reset wake/renew warning for %s: %s", aid, wake_exc)
+        pool_store.update(aid, ok=True, assigned=True, checked=True, last_error="")
+
+    pool_store.clear_all_cooldowns(aid)
+    _drop_protocol_worker_safe(aid)
+    return {
+        "ok": True,
+        "id": aid,
+        "old_vm_id": old_vm_id,
+        "vm_id": new_vm_id,
+        "gateway_url": new_gw,
+        "vm_selection_synced": synced,
+        "vm_state": vm_state,
+        "message": f"工作区 VM 已重置（{old_vm_id[:8]} → {new_vm_id[:8]}）",
+    }
 
 
 def media_url(name: str, *, base_url: str | None = None) -> str:
@@ -2376,11 +2461,15 @@ def run_generation(
             )
             pool_store.note_use(aid_cur)
             pool_store.reset_408(aid_cur)
+            if expect == "video":
+                pool_store.record_video_success(aid_cur)
             res["_engine_log"] = log_lines
             res["_engine_attempts"] = attempts
             return res, aid_cur
         except (MuseAuthError, MuseProxyError, MuseGenerationError) as exc:
-            if not acc_row and last_err is not None and str(exc) == EMPTY_POOL_MSG:
+            if not acc_row:
+                if last_err is None or str(exc) != EMPTY_POOL_MSG:
+                    last_err = exc
                 break
             last_err = exc
             aid_fail = str(acc_row.get("id") or "")

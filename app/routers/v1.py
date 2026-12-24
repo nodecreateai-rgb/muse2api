@@ -208,6 +208,11 @@ async def _parse_media_request(
             out["duration"] = int(form.get("duration"))  # type: ignore[arg-type]
         except (TypeError, ValueError):
             pass
+    elif form.get("seconds") not in (None, ""):
+        try:
+            out["duration"] = int(form.get("seconds"))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            pass
 
     fields = [
         (name, value)
@@ -824,8 +829,15 @@ async def _handle_video_create(
 ):
     from app.muse_engine.engine import MAX_REFERENCE_IMAGES
     from app.muse_engine.model_aliases import resolve_model
-    from app.muse_engine.prompts import PromptError, build_video_prompt, reference_kinds, videos_first
+    from app.muse_engine.prompts import (
+        PromptError,
+        build_video_prompt,
+        default_video_timeout,
+        reference_kinds,
+        videos_first,
+    )
     from app.muse_engine.service import (
+        engine_config,
         prepare_reference_images,
         queue_video_task,
         resolve_video_task_source,
@@ -872,9 +884,10 @@ async def _handle_video_create(
             refs, kinds = videos_first(refs, kinds)
         raw_audio = parsed.get("audio")
         audio_flag = raw_audio if isinstance(raw_audio, bool) else None
+        raw_dur = parsed.get("duration") if parsed.get("duration") is not None else parsed.get("seconds")
         api_prompt = build_video_prompt(
             prompt,
-            duration=parsed.get("duration"),
+            duration=raw_dur,
             size=parsed.get("size"),
             aspect_ratio=parsed.get("aspect_ratio"),
             resolution=parsed.get("resolution"),
@@ -896,11 +909,16 @@ async def _handle_video_create(
             extra_kw["video_mode"] = str(video_mode)
         if concat:
             extra_kw["concat"] = True
+        eff_timeout = (
+            int(parsed["timeout"])
+            if parsed.get("timeout")
+            else default_video_timeout(raw_dur, engine_config().video_timeout)
+        )
         out = queue_video_task(
             prompt=prompt,
             api_prompt=api_prompt,
             reference_images=refs,
-            timeout=int(parsed["timeout"]) if parsed.get("timeout") else None,
+            timeout=eff_timeout,
             base_url=base_url,
             **extra_kw,
         )

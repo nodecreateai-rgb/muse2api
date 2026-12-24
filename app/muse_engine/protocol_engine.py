@@ -278,7 +278,19 @@ def _event_is_ours(
 
 
 _VIDEO_QUOTA_REFUSAL_RE = re.compile(
-    r"(?:生成不了|无法生成|不能生成|先不重复提交|提交也会被拦下|不会重复提交|被拦下|额度已达上限|video\s+limit\s+reached|reached\s+your\s+video\s+limit|cannot\s+generate\s+video)",
+    r"(?:生成不了|无法生成|不能生成|还没生成|没有成片|没有可交付|启动不了|还没启动|"
+    r"先不重复提交|提交也会被拦下|不会重复提交|不会拿新\s*brief\s*去试提交|没有重复探额度|不再重复探额度|"
+    r"被拦下|被额度挡住|额度已达上限|还没有恢复|还没恢复|排进待补队列|已加入待生成队列|按待补队列收下|"
+    r"video\s+limit\s+reached|reached\s+(?:your\s+)?(?:weekly\s+|daily\s+)?video\s+(?:generation\s+)?limit|"
+    r"cannot\s+generate\s+video)",
+    re.I,
+)
+_ASYNC_MEDIA_BLOCK_RE = re.compile(
+    r"(?:配额|额度|限额|积分|上限|待补队列|待生成队列|排第\s*\d+\s*(?:项|组)|队列(?:现在|目前)?共|"
+    r"生成不了|无法生成|不能生成|还没生成|没有成片|启动不了|还没启动|不会拿新\s*brief|没有重复探额度|"
+    r"不支持|不允许|违规|地区受限|国家[^。！？!?\n]{0,12}不支持|"
+    r"this message couldn['’]t be displayed|message formatting couldn['’]t load|\bscheduled\s+task\b|"
+    r"\b(?:quota|credits?|limit\s+reached|cannot|unable|failed|overloaded|temporarily unavailable)\b)",
     re.I,
 )
 _ASYNC_MEDIA_ACK_RE = re.compile(
@@ -290,12 +302,22 @@ _SOFT_QUOTA_CAVEAT_RE = re.compile(
     r"(?:如果[^。！？!?\n]{0,12}(?:被挡住|被拦下)|刚才提示达上限|视频额度仍在|排进待补队列|额度恢复后)",
     re.I,
 )
+_SERVICE_ANOMALY_RE = re.compile(
+    r"(?:this message couldn['’]t be displayed|message formatting couldn['’]t load|"
+    r"\bscheduled\s+task\b|\bview\s+scheduled\s+task\b|"
+    r"\b50[234]\b|服务(?:那边)?暂时(?:过载|不可用)|temporarily unavailable|service unavailable|overloaded)",
+    re.I,
+)
 
 
 def is_async_media_ack(text: str | None) -> bool:
     """Return True when the assistant acknowledged starting async media generation."""
     s = str(text or "").strip()
     if not s:
+        return False
+    if _SOFT_QUOTA_CAVEAT_RE.search(s) and re.search(r"已(?:经)?开始生成|started\s+generating", s, re.I):
+        return True
+    if _ASYNC_MEDIA_BLOCK_RE.search(s):
         return False
     return bool(_ASYNC_MEDIA_ACK_RE.search(s))
 
@@ -315,9 +337,30 @@ def is_video_quota_refusal(text: str | None) -> bool:
     s = str(text or "").strip()
     if not s or not looks_like_video_quota_exhausted_text(s):
         return False
-    if _VIDEO_QUOTA_REFUSAL_RE.search(s) and not re.search(r"已(?:经)?开始生成|started\s+generating", s, re.I):
-        return True
-    return False
+    if re.search(r"已(?:经)?开始生成|started\s+generating", s, re.I) and not re.search(
+        r"还没启动|还没生成|没有成片|生成不了|启动不了", s, re.I
+    ):
+        return False
+    return bool(_VIDEO_QUOTA_REFUSAL_RE.search(s) or looks_like_video_quota_exhausted_text(s))
+
+
+def is_stale_queue_refusal(text: str | None) -> bool:
+    """Return True when the assistant shelves a request into a stale workspace queue without starting."""
+    from app.muse_engine.quota_http import looks_like_stale_queue_refusal
+
+    s = str(text or "").strip()
+    if not s:
+        return False
+    if re.search(r"已(?:经)?开始生成|started\s+generating", s, re.I) and not re.search(
+        r"还没启动|还没生成|没有成片|生成不了|启动不了", s, re.I
+    ):
+        return False
+    return looks_like_stale_queue_refusal(s)
+
+
+def is_service_anomaly_text(text: str | None) -> bool:
+    s = str(text or "").strip()
+    return bool(s and _SERVICE_ANOMALY_RE.search(s))
 
 
 def _scoped_transcript_messages(
@@ -709,6 +752,16 @@ class ProtocolEngine:
                                         snippet = cur_text[:200]
                                         raise MuseGenerationError(
                                             f"视频额度已达上限（7天/24h 滚动限制），请等待恢复或切换账号: {snippet}"
+                                        )
+                                    if expect == "video" and not cur_has_expect and is_stale_queue_refusal(cur_text):
+                                        snippet = cur_text[:200]
+                                        raise MuseGenerationError(
+                                            f"助手沿用历史待补队列未发起视频生成（建议在号池对该账号执行「重置VM」）: {snippet}"
+                                        )
+                                    if expect in ("video", "image") and not cur_has_expect and is_service_anomaly_text(cur_text):
+                                        snippet = cur_text[:200]
+                                        raise MuseGenerationError(
+                                            f"上游媒体服务暂时异常（未产出成品，可换号重试）: {snippet}"
                                         )
                                     if expect in ("video", "image") and not cur_has_expect and not presentation_ready and is_async_media_ack(cur_text):
                                         awaiting_followup_media = True

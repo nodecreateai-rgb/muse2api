@@ -383,10 +383,14 @@ class MuseV2ModelsTests(unittest.TestCase):
             "getVoiceVal",
             "optgroup",
             "tprev",
+            "clear_vcool",
+            "reset_vm",
+            "视频冷却至",
+            "额度/限流",
         ):
             self.assertIn(needle, js_text, f"missing {needle} in static/app.js")
         self.assertNotIn('<datalist id="tvoices">', js_text)
-        self.assertIn("20261222a", html_text)
+        self.assertIn("20261224a", html_text)
         self.assertIn("repeat(5,1fr)", css_text)
         self.assertIn(".split.gen>.card.genform{display:block;overflow-y:auto;", css_text)
         self.assertNotIn(".split.gen>.card{margin-bottom:0;min-height:0;display:flex;flex-direction:column;overflow:hidden}", css_text)

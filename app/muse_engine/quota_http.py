@@ -29,9 +29,11 @@ _USER_AGENT = (
 )
 
 _QUOTA_NEXT_ACTION_ID = "406cd44441421b58cea8309747129141947de9f499"
+_UPDATE_USER_PREFERENCES_NEXT_ACTION_ID = "40518ddfdf9b262afd43b4bcfc047a530bf6081ee7"
 _NEXT_ACTION_LOCK = threading.Lock()
 _NEXT_ACTION_CACHE: dict[str, str] = {
     "fetchSubscriptionAction": _QUOTA_NEXT_ACTION_ID,
+    "updateUserPreferencesAction": _UPDATE_USER_PREFERENCES_NEXT_ACTION_ID,
 }
 _NEXT_ACTION_FAILED_AT: dict[tuple[str, str], float] = {}
 _NEXT_ACTION_FAIL_COOLDOWN_S = 60.0
@@ -61,13 +63,52 @@ _QUOTA_EXHAUSTED_PATTERNS = (
 )
 
 
+_VIDEO_QUOTA_NEGATED_RE = re.compile(
+    r"(?:尚未|仍未|没有|未)(?:达|用完|耗尽)|"
+    r"(?:额度|配额)(?:已经?)?恢复(?!后)|"
+    r"(?:额度|配额)(?:还|仍)?(?:剩余?|可用)|"
+    r"\b(?:not|never|haven['’]t|hasn['’]t)\s+(?:yet\s+)?(?:reached|exhausted|exceeded|used up)\b|"
+    r"\b(?:limit|quota)\s+(?:has\s+)?(?:reset|recovered|been restored)\b",
+    re.I,
+)
+
+_WEEKLY_VIDEO_QUOTA_RE = re.compile(
+    r"(?:"
+    r"\b(?:you(?:['’]ve| have)?|we(?:['’]ve| have)?)\s+(?:already\s+)?(?:reached|exceeded|used up)\s+"
+    r"(?:your |the |our )?(?:weekly|7[- ]day)\s+(?:video|media)(?: generation)?\s*(?:limit|quota)\b|"
+    r"\b(?:weekly|7[- ]day)\s+(?:video|media)(?: generation)?\s*(?:limit|quota)\s+"
+    r"(?:(?:is|has been)\s+)?(?:exhausted|reached|exceeded|used up|depleted)\b|"
+    r"(?:本周|每周|(?:过去|最近|近|滚动)?\s*7\s*天)(?:的)?(?:视频|媒体)(?:生成)?(?:次数|额度|配额|限额)?"
+    r"[^。！？!?\n]{0,20}(?:已(?:经)?(?:耗尽|用完|用尽|达(?:到)?(?:了)?上限)|上限|耗尽|用尽|还没有恢复|还没恢复|未恢复)|"
+    r"视频额度[^。！？!?\n]{0,16}(?:最近|过去|近|滚动)?\s*7\s*天[^。！？!?\n]{0,12}(?:上限|限额|用完|耗尽)|"
+    r"已(?:经)?达(?:到)?(?:了)?(?:本周|每周|(?:过去|最近|近|滚动)?\s*7\s*天)(?:的)?(?:视频|媒体)(?:生成)?(?:次数|额度)?(?:上限|限额)|"
+    r"\b(?:past|last|rolling)\s*7\s*days?\b[^.\n]{0,30}\b(?:video|media)\s*(?:limit|quota)\b|"
+    r"\b(?:video|media)\s*(?:limit|quota)\b[^.\n]{0,20}\b(?:past|last|rolling)\s*7\s*days?\b|"
+    r"\bvideo_weekly_budget_exhausted\b"
+    r")",
+    re.I,
+)
+
 _VIDEO_QUOTA_RE = re.compile(
     r"(?:"
-    r"视频额度[^。！？!?\n]{0,30}(?:上限|限制|用尽|用完|耗尽|已满|不足|恢复|挡住|拦下|待补)|"
-    r"(?:最近\s*7\s*天|7\s*天|滚动\s*24\s*小时|24\s*小时)[^。！？!?\n]{0,16}(?:上限|额度|限制)|"
-    r"video\s*(?:quota|limit|generation\s*limit)|"
-    r"rolling\s*(?:7[- ]?day|24[- ]?hour)[^.\n]{0,20}(?:limit|quota)|"
-    r"(?:reached|hit|exceeded)\s+(?:your\s+)?(?:daily|weekly|rolling)?\s*video\s*(?:limit|quota)"
+    r"滚动\s*(?:24\s*小时|7\s*天)[^。！？!?\n]{0,40}(?:已耗尽|耗尽|已用完|用完|用尽|已达(?:到)?[^。！？!?\n]{0,16}上限|达到上限|达上限|上限|已满|不足|限额|耗尽周期|同一额度周期|恢复后)|"
+    r"(?:视频|内置视频|媒体)(?:通道|额度|配额|限额|生成额度)[^。！？!?\n]{0,30}(?:上限|限制|用尽|用完|耗尽|已满|不足|挡住|拦下|仍在耗尽周期|还没有恢复|还没恢复|未恢复|恢复后)|"
+    r"(?:最近\s*7\s*天|过去\s*7\s*天|近\s*7\s*天|滚动\s*24\s*小时|24\s*小时|本周|每周)[^。！？!?\n]{0,20}(?:视频|媒体)?(?:额度|配额|次数|限额|limit)[^。！？!?\n]{0,16}(?:上限|耗尽|用完|已达|达到|已满|不足|还没有恢复|还没恢复|reached|exhausted|exceeded)|"
+    r"返回了?限额|仍在耗尽周期|仍在同一额度周期|没有重复探额度|不再重复探额度|不会拿新\s*brief\s*去试提交|"
+    r"(?:rolling\s*(?:24[\s-]*h(?:our)?|7[\s-]*days?)|past\s*7\s*days?|last\s*7\s*days?|daily|weekly)\s*(?:video\s*)?(?:quota|limit|allowance)\s*(?:is\s*|has\s*been\s*)?(?:exhausted|reached|used\s*up|exceeded|depleted)|"
+    r"(?:video|media)\s*(?:generation\s*)?(?:quota|limit)\s*(?:for\s+(?:the\s+)?(?:past|last|rolling)\s*(?:24[\s-]*h(?:ours?)?|7\s*days?)\s*)?(?:is\s*|has\s*been\s*)?(?:exhausted|exceeded|reached|depleted|used\s*up)|"
+    r"(?:reached|hit|exceeded)\s+(?:your\s+|the\s+)?(?:daily|weekly|rolling)?\s*video\s*(?:generation\s*)?(?:limit|quota)|"
+    r"\bvideo_(?:daily|weekly)_budget_exhausted\b"
+    r")",
+    re.I,
+)
+
+_STALE_QUEUE_REFUSAL_RE = re.compile(
+    r"(?:"
+    r"已加入待(?:生成|补)队列|按待(?:生成|补)队列收下|排进待(?:生成|补)队列|"
+    r"待(?:生成|补)队列(?:现在|目前)?共\s*\d+|队列(?:现在|目前)?共\s*\d+\s*组|"
+    r"排第\s*\d+\s*(?:项|组)|第\s*\d+\s*组[^。！？!?\n]{0,24}(?:待生成|待补)|"
+    r"等你选好顺序或让我重试时|不会拿新\s*brief\s*去试提交|我先不重复提交|没有重复探额度|不再重复探额度"
     r")",
     re.I,
 )
@@ -84,9 +125,33 @@ def looks_like_quota_exhausted_text(msg: str | None) -> bool:
 def looks_like_video_quota_exhausted_text(msg: str | None) -> bool:
     """Detect video-channel rolling 7d/24h quota exhaustion without disabling chat/image."""
     text = str(msg or "").strip()
+    if not text or text.endswith(("?", "？")):
+        return False
+    if _VIDEO_QUOTA_NEGATED_RE.search(text):
+        return False
+    return bool(_WEEKLY_VIDEO_QUOTA_RE.search(text) or _VIDEO_QUOTA_RE.search(text))
+
+
+def is_weekly_video_quota_text(msg: str | None) -> bool:
+    """Return True when the video quota failure explicitly indicates a 7-day / weekly limit."""
+    text = str(msg or "").strip()
+    if not text or text.endswith(("?", "？")) or _VIDEO_QUOTA_NEGATED_RE.search(text):
+        return False
+    return bool(
+        _WEEKLY_VIDEO_QUOTA_RE.search(text)
+        or (
+            looks_like_video_quota_exhausted_text(text)
+            and re.search(r"(?:7\s*天|本周|每周|weekly|7[- ]?days?)", text, re.I)
+        )
+    )
+
+
+def looks_like_stale_queue_refusal(msg: str | None) -> bool:
+    """Detect agent replies that shelve a request into a stale workspace pending queue."""
+    text = str(msg or "").strip()
     if not text:
         return False
-    return bool(_VIDEO_QUOTA_RE.search(text))
+    return bool(_STALE_QUEUE_REFUSAL_RE.search(text))
 
 
 def _cookies_header(cookies: dict[str, str]) -> str:
@@ -172,6 +237,7 @@ def _discover_next_action_id(
     cookies: dict[str, str],
     proxy: dict[str, Any] | None = None,
     page_path: str = "/thread/new",
+    seed_html: str | None = None,
     timeout: float = 15.0,
     max_depth: int = 2,
 ) -> str | None:
@@ -190,19 +256,20 @@ def _discover_next_action_id(
         sess.mount("https://", adapter)
         try:
             with request_proxy_context(proxy) as proxy_options:
-                r_page = sess.get(
-                    f"https://muse.ai{page_path}",
-                    headers={"Cookie": _cookies_header(cookies), "User-Agent": _USER_AGENT},
-                    timeout=timeout,
-                    allow_redirects=False,
-                    **proxy_options,
-                )
-                if r_page.status_code in (401,):
-                    raise MuseAuthError(f"Next-Action discovery HTTP {r_page.status_code} ({page_path})")
-                if r_page.status_code != 200:
-                    _NEXT_ACTION_FAILED_AT[(action_name, stale_id)] = time.time()
-                    return None
-                seed_html = r_page.text
+                if seed_html is None:
+                    r_page = sess.get(
+                        f"https://muse.ai{page_path}",
+                        headers={"Cookie": _cookies_header(cookies), "User-Agent": _USER_AGENT},
+                        timeout=timeout,
+                        allow_redirects=False,
+                        **proxy_options,
+                    )
+                    if r_page.status_code in (401,):
+                        raise MuseAuthError(f"Next-Action discovery HTTP {r_page.status_code} ({page_path})")
+                    if r_page.status_code != 200:
+                        _NEXT_ACTION_FAILED_AT[(action_name, stale_id)] = time.time()
+                        return None
+                    seed_html = r_page.text
 
                 current_urls = sorted(set(_NEXT_CHUNK_URL_RE.findall(seed_html)))
                 seen = set(current_urls)
@@ -422,3 +489,195 @@ def fetch_quota_http(
     """Fetch subscription & weekly/topup quota via pure HTTP Next-Action call."""
     quota, _, _, _ = fetch_quota_with_cookies(cookies, None, proxy=proxy, timeout=timeout)
     return quota
+
+
+def fetch_live_session_http(
+    cookies: dict[str, str],
+    *,
+    proxy: dict[str, Any] | None = None,
+    timeout: float = 20.0,
+) -> dict[str, Any]:
+    """Fetch live muse.ai session metadata via GET /api/session?vm_state=live."""
+    cookie_hdr = _cookies_header(cookies)
+    if not cookie_hdr:
+        raise MuseAuthError("账号缺少 Cookie")
+    headers = {
+        "Cookie": cookie_hdr,
+        "User-Agent": _USER_AGENT,
+        "Accept": "application/json",
+    }
+    with request_proxy_context(proxy) as proxy_options:
+        try:
+            resp = requests.get(
+                "https://muse.ai/api/session?vm_state=live",
+                headers=headers,
+                timeout=timeout,
+                **proxy_options,
+            )
+        except requests.RequestException as exc:
+            if proxy:
+                raise MuseProxyError(f"账号代理访问 /api/session 失败 ({type(exc).__name__})") from None
+            raise MuseGenerationError(f"访问 /api/session 网络失败 ({type(exc).__name__})") from None
+
+    if resp.status_code == 407 and proxy:
+        raise MuseProxyError("账号代理认证失败 (HTTP 407)")
+    if resp.status_code == 401:
+        raise MuseAuthError("会话已过期 (/api/session HTTP 401)")
+    if resp.status_code != 200:
+        raise MuseGenerationError(f"/api/session HTTP {resp.status_code}")
+    try:
+        data = resp.json()
+    except Exception as exc:
+        raise MuseGenerationError("/api/session 返回非 JSON") from exc
+    if not isinstance(data, dict):
+        raise MuseGenerationError("/api/session 返回格式异常")
+    if data.get("status") != "assigned":
+        raise MuseGenerationError(f"/api/session 状态异常: {data.get('status')!r}")
+    return data
+
+
+def replace_vm_http(
+    cookies: dict[str, str],
+    source_env_id: str,
+    *,
+    destination_type: str = "standard",
+    intent: str = "reset",
+    proxy: dict[str, Any] | None = None,
+    timeout: float = 60.0,
+) -> dict[str, Any]:
+    """Trigger muse.ai VM replacement (Reset Muse) via POST /api/hatch/replace-vm."""
+    cookie_hdr = _cookies_header(cookies)
+    if not cookie_hdr:
+        raise MuseAuthError("账号缺少 Cookie")
+    headers = {
+        "Cookie": cookie_hdr,
+        "User-Agent": _USER_AGENT,
+        "Accept": "*/*",
+        "Content-Type": "application/json",
+        "Origin": "https://muse.ai",
+        "Referer": "https://muse.ai/settings",
+        "sec-fetch-site": "same-origin",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-dest": "empty",
+    }
+    payload = {
+        "sourceEnvId": source_env_id,
+        "destinationType": destination_type,
+        "intent": intent,
+    }
+    with request_proxy_context(proxy) as proxy_options:
+        try:
+            resp = requests.post(
+                "https://muse.ai/api/hatch/replace-vm",
+                headers=headers,
+                json=payload,
+                timeout=timeout,
+                **proxy_options,
+            )
+        except requests.RequestException as exc:
+            if proxy:
+                raise MuseProxyError(f"账号代理执行 replace-vm 失败 ({type(exc).__name__})") from None
+            raise MuseGenerationError(f"replace-vm 网络失败 ({type(exc).__name__})") from None
+
+    if resp.status_code == 407 and proxy:
+        raise MuseProxyError("账号代理认证失败 (HTTP 407)")
+    if resp.status_code == 401:
+        raise MuseAuthError("Reset Muse HTTP 401 (会话已过期)")
+    try:
+        data = resp.json()
+    except Exception:
+        data = None
+    if not resp.ok:
+        code = data.get("code") if isinstance(data, dict) else None
+        if code == "authentication_required":
+            raise MuseAuthError("Reset Muse authentication_required")
+        detail = code or (resp.text or "")[:160]
+        raise MuseGenerationError(f"/api/hatch/replace-vm HTTP {resp.status_code}: {detail}")
+    if not isinstance(data, dict) or data.get("ok") is not True or not data.get("vmId"):
+        code = data.get("code") if isinstance(data, dict) else "invalid_response"
+        if code == "authentication_required":
+            raise MuseAuthError("Reset Muse authentication_required")
+        raise MuseGenerationError(f"/api/hatch/replace-vm 失败: {code}")
+    return data
+
+
+def sync_vm_selection_best_effort(
+    cookies: dict[str, str],
+    new_vm_id: str,
+    new_gateway_url: str,
+    expected_revision: int | None,
+    *,
+    proxy: dict[str, Any] | None = None,
+    timeout: float = 20.0,
+) -> bool:
+    """Best-effort sync of vm_selection.override via updateUserPreferencesAction."""
+    if expected_revision is None:
+        return False
+    cookie_hdr = _cookies_header(cookies)
+    if not cookie_hdr:
+        return False
+    try:
+        with request_proxy_context(proxy) as proxy_options:
+            r_set = requests.get(
+                "https://muse.ai/settings",
+                headers={"Cookie": cookie_hdr, "User-Agent": _USER_AGENT},
+                timeout=timeout,
+                **proxy_options,
+            )
+            if r_set.status_code != 200:
+                return False
+            m_owner = re.search(r'ownerId["\\]*:\s*["\\]*([A-Za-z0-9_-]+)', r_set.text)
+            if not m_owner:
+                return False
+            owner_id = m_owner.group(1)
+            payload = [
+                {
+                    "pawOverrides": json.dumps(
+                        {"gatewayUrl": new_gateway_url, "vmName": new_vm_id},
+                        separators=(",", ":"),
+                    ),
+                    "vmOverrideGatewayUrl": new_gateway_url,
+                    "vmOverrideVmName": new_vm_id,
+                    "expectedVmSelectionRevision": int(expected_revision),
+                    "expectedVmSelectionOwnerId": owner_id,
+                }
+            ]
+
+            def _post_pref(action_id: str) -> Any:
+                return requests.post(
+                    "https://muse.ai/settings",
+                    headers={
+                        "Cookie": cookie_hdr,
+                        "User-Agent": _USER_AGENT,
+                        "Origin": "https://muse.ai",
+                        "Referer": "https://muse.ai/settings",
+                        "next-action": action_id,
+                        "Accept": "text/x-component",
+                        "Content-Type": "text/plain;charset=UTF-8",
+                        "sec-fetch-site": "same-origin",
+                        "sec-fetch-mode": "cors",
+                        "sec-fetch-dest": "empty",
+                    },
+                    data=json.dumps(payload),
+                    timeout=timeout,
+                    **proxy_options,
+                )
+
+            aid = get_next_action_id("updateUserPreferencesAction", _UPDATE_USER_PREFERENCES_NEXT_ACTION_ID)
+            r_pref = _post_pref(aid)
+            if _is_action_not_found_response(r_pref):
+                new_id = _discover_next_action_id(
+                    "updateUserPreferencesAction",
+                    stale_id=aid,
+                    cookies=cookies,
+                    proxy=proxy,
+                    page_path="/settings",
+                    seed_html=r_set.text,
+                    timeout=timeout,
+                    max_depth=2,
+                )
+                if new_id:
+                    r_pref = _post_pref(new_id)
+            return r_pref.status_code == 200
+    except Exception:
+        return False

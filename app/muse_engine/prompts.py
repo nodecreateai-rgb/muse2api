@@ -69,6 +69,20 @@ def video_seconds(duration: int | None) -> int:
     return max(VIDEO_MIN_SECONDS, min(VIDEO_MAX_SECONDS, value))
 
 
+def default_video_timeout(duration: int | None, configured_timeout: int | None = None) -> int:
+    """Duration-aware tiered video timeout (aligned with upstream muse2api v1.6.20):
+    <=12s: 420s, 13-20s: 600s, 21-30s: 840s; honors higher configured_timeout."""
+    sec = video_seconds(duration)
+    if sec <= 12:
+        tier = 420
+    elif sec <= 20:
+        tier = 600
+    else:
+        tier = 840
+    base = int(configured_timeout or 0)
+    return max(tier, base) if base > 420 else tier
+
+
 def video_mode_instruction(mode: str | None, kinds: list[str]) -> str:
     """Describe reference video intent: edit (do not continue) or extend seamlessly."""
     if "video" not in kinds:
@@ -252,6 +266,7 @@ def build_image_prompt(
         )
     if extra:
         parts.append(str(extra))
+    parts.append("请立即实际调用内置视频生成工具生成并交付本条视频，忽略任何历史待补或待生成队列，严禁只回复已加入队列")
     return "，".join(parts)
 
 
@@ -352,4 +367,5 @@ def build_video_prompt(
         parts.append(f"避免出现：{str(negative_prompt).strip()}")
     if extra:
         parts.append(str(extra))
+    parts.append("请立即实际调用内置视频生成工具生成并交付本条视频，忽略任何历史待补或待生成队列，严禁只回复已加入队列")
     return "，".join(parts)

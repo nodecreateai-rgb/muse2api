@@ -194,7 +194,18 @@ async def import_accounts(body: ImportBody, request: Request):
 
 class BatchBody(BaseModel):
     ids: list[str] = Field(default_factory=list)
-    action: Literal["enable", "disable", "delete", "check", "reset", "credits", "relogin", "keepalive"] = "enable"
+    action: Literal[
+        "enable",
+        "disable",
+        "delete",
+        "check",
+        "reset",
+        "credits",
+        "relogin",
+        "keepalive",
+        "clear_video_cooldown",
+        "reset_vm",
+    ] = "enable"
     all: bool = False
 
 
@@ -211,6 +222,7 @@ async def batch_accounts(body: BatchBody, request: Request):
         keepalive_account,
         quota as engine_quota,
         relogin_account,
+        reset_account_vm,
         test_account_session,
     )
 
@@ -226,6 +238,17 @@ async def batch_accounts(body: BatchBody, request: Request):
             elif body.action == "delete":
                 pool_store.delete(aid)
                 affected += 1
+            elif body.action == "clear_video_cooldown":
+                pool_store.clear_video_cooldown(aid)
+                affected += 1
+                valid += 1
+            elif body.action == "reset_vm":
+                r = await asyncio.to_thread(reset_account_vm, aid)
+                affected += 1
+                if r.get("ok"):
+                    valid += 1
+                else:
+                    invalid += 1
             elif body.action == "credits":
                 q = await asyncio.to_thread(engine_quota, aid)
                 affected += 1
@@ -234,6 +257,8 @@ async def batch_accounts(body: BatchBody, request: Request):
                 else:
                     invalid += 1
             elif body.action in ("check", "reset"):
+                if body.action == "reset":
+                    pool_store.clear_all_cooldowns(aid)
                 r = await asyncio.to_thread(test_account_session, aid)
                 affected += 1
                 if r.get("ok"):
@@ -475,6 +500,29 @@ async def relogin_one(aid: str, request: Request):
         if k not in ("cookies", "cookies_exp", "session")
     }
     return {"ok": bool(result.get("ok")), **out}
+
+
+@router.post("/{aid}/clear-video-cooldown")
+async def clear_account_video_cooldown(aid: str, request: Request):
+    require_admin(request)
+    if not pool_store.get(aid):
+        raise HTTPException(status_code=404, detail={"error": "not_found"})
+    pool_store.clear_video_cooldown(aid)
+    return {"ok": True, "id": aid, "message": "已解除视频冷却"}
+
+
+@router.post("/{aid}/reset-vm")
+async def reset_account_vm_endpoint(aid: str, request: Request):
+    require_admin(request)
+    if not pool_store.get(aid):
+        raise HTTPException(status_code=404, detail={"error": "not_found"})
+    from app.muse_engine.service import reset_account_vm
+
+    try:
+        result = await asyncio.to_thread(reset_account_vm, aid)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "id": aid, "error": str(exc)[:300]}
+    return result
 
 
 @router.post("/{aid}/cookies")

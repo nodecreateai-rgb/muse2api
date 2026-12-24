@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 import uuid
@@ -286,6 +287,15 @@ def _row_to_public(row: dict[str, Any], *, include_secrets: bool = False) -> dic
     label = row.get("label") or name or email or row.get("id") or ""
     account = email or label
     has_pwd, can_relogin = _can_relogin_flags(row, secrets)
+    now_ts = time.time()
+    q_dict = quota if isinstance(quota, dict) else {}
+    vc_until_raw = q_dict.get("video_cooldown_until")
+    try:
+        vc_until = int(float(vc_until_raw)) if vc_until_raw else None
+    except (TypeError, ValueError):
+        vc_until = None
+    v_cooling = bool(vc_until and vc_until > now_ts)
+    v_ts_24h = _prune_video_ts(q_dict, now=now_ts)
     out: dict[str, Any] = {
         "id": row["id"],
         "label": label,
@@ -317,6 +327,11 @@ def _row_to_public(row: dict[str, Any], *, include_secrets: bool = False) -> dic
         "checked_at": row.get("checked_at"),
         "use_count": int(row.get("use_count") or 0),
         "quota": quota,
+        "video_cooling": v_cooling,
+        "video_cooldown_until": vc_until if v_cooling else None,
+        "video_cooldown_reason": str(q_dict.get("video_cooldown_reason") or "") if v_cooling else "",
+        "video_cooldown_mode": str(q_dict.get("video_cooldown_mode") or "") if v_cooling else "",
+        "video_count_24h": len(v_ts_24h),
         "proxy": (
             {
                 "server": (proxy or {}).get("server"),
@@ -937,6 +952,36 @@ def mark_quota_exhausted(aid: str, reason: str = "") -> dict[str, Any] | None:
     return update(aid, quota=cur, checked=True, last_error=err_msg)
 
 
+VIDEO_WINDOW_SEC = 86400
+VIDEO_QUOTA_MIN_COOLDOWN = 1800
+VIDEO_QUOTA_MAX_COOLDOWN = 21600
+VIDEO_WEEKLY_COOLDOWN_SEC = 21600
+VIDEO_WEEKLY_COOLDOWN_MAX_SEC = 86400
+VIDEO_QUOTA_BUFFER_SEC = 300
+VIDEO_REGION_COOLDOWN_SEC = 21600
+
+_MONTH_MAP = {
+    "jan": 1, "january": 1,
+    "feb": 2, "february": 2,
+    "mar": 3, "march": 3,
+    "apr": 4, "april": 4,
+    "may": 5,
+    "jun": 6, "june": 6,
+    "jul": 7, "july": 7,
+    "aug": 8, "august": 8,
+    "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10,
+    "nov": 11, "november": 11,
+    "dec": 12, "december": 12,
+}
+_WEEKLY_RESET_DATE_RE = re.compile(
+    r"\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+    r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+    r"\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?\b",
+    re.I,
+)
+
+
 def _parse_quota_dict(quota_raw: Any) -> dict[str, Any]:
     if not quota_raw:
         return {}
@@ -947,6 +992,73 @@ def _parse_quota_dict(quota_raw: Any) -> dict[str, Any]:
         except json.JSONDecodeError:
             return {}
     return dict(quota_raw) if isinstance(quota_raw, dict) else {}
+
+
+def _prune_video_ts(quota_raw: Any, now: float | None = None) -> list[float]:
+    """Return sorted video generation timestamps within the rolling 24h window."""
+    q = _parse_quota_dict(quota_raw)
+    raw = q.get("video_timestamps")
+    if not isinstance(raw, list):
+        return []
+    cur = time.time() if now is None else float(now)
+    cutoff = cur - VIDEO_WINDOW_SEC
+    out: list[float] = []
+    for item in raw:
+        try:
+            ts = float(item)
+        except (TypeError, ValueError):
+            continue
+        if ts >= cutoff:
+            out.append(ts)
+    out.sort()
+    return out
+
+
+def _weekly_reset_ts(quota_raw: Any, now: float | None = None) -> float:
+    """Parse weekly reset timestamp from resets_at or weekly_reset ('resets on Dec 25')."""
+    import datetime as _dt
+
+    q = _parse_quota_dict(quota_raw)
+    cur = time.time() if now is None else float(now)
+    ra = q.get("resets_at")
+    if isinstance(ra, (int, float)) and ra > 0:
+        ts = float(ra) / 1000.0 if float(ra) > 1e12 else float(ra)
+        return ts if ts > cur else 0.0
+    if isinstance(ra, str) and ra.strip():
+        s = ra.strip()
+        try:
+            num = float(s)
+            ts = num / 1000.0 if num > 1e12 else num
+            return ts if ts > cur else 0.0
+        except ValueError:
+            pass
+        try:
+            dt = _dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=_dt.timezone.utc)
+            ts = dt.timestamp()
+            return ts if ts > cur else 0.0
+        except ValueError:
+            pass
+
+    wr = str(q.get("weekly_reset") or "").strip()
+    if wr:
+        m = _WEEKLY_RESET_DATE_RE.search(wr)
+        if m:
+            month = _MONTH_MAP.get(m.group(1).lower())
+            day = int(m.group(2))
+            now_dt = _dt.datetime.fromtimestamp(cur, tz=_dt.timezone.utc)
+            year = int(m.group(3)) if m.group(3) else now_dt.year
+            if month:
+                try:
+                    cand = _dt.datetime(year, month, day, 0, 0, 0, tzinfo=_dt.timezone.utc)
+                    if not m.group(3) and cand.timestamp() <= cur - 86400:
+                        cand = _dt.datetime(year + 1, month, day, 0, 0, 0, tzinfo=_dt.timezone.utc)
+                    if cand.timestamp() > cur:
+                        return cand.timestamp()
+                except ValueError:
+                    pass
+    return 0.0
 
 
 def is_video_cooling(quota_raw: Any, now: float | None = None) -> bool:
@@ -961,16 +1073,84 @@ def is_video_cooling(quota_raw: Any, now: float | None = None) -> bool:
         return False
 
 
-def mark_video_cooldown(aid: str, reason: str = "", minutes: int = 60) -> int:
-    """Put only the video channel into cooldown inside quota_cache JSON (no schema change)."""
+def record_video_success(aid: str) -> None:
+    """Record a completed video timestamp (rolling 24h) and reset video quota cooldown/streak."""
+    if not aid:
+        return
+    row = get(aid)
+    if not row:
+        return
+    now = time.time()
+    cur = _parse_quota_dict(row.get("quota_cache"))
+    vts = _prune_video_ts(cur, now=now)
+    vts.append(now)
+    cur["video_timestamps"] = vts
+    cur.pop("video_cooldown_until", None)
+    cur.pop("video_cooldown_reason", None)
+    cur.pop("video_cooldown_mode", None)
+    cur.pop("video_quota_streak", None)
+    update(aid, quota=cur)
+
+
+def mark_video_cooldown(
+    aid: str,
+    reason: str = "",
+    minutes: int | None = None,
+    *,
+    mode: str = "quota",
+) -> int:
+    """Put only the video channel into graduated cooldown inside quota_cache JSON."""
     if not aid:
         return 0
     row = get(aid)
     if not row:
         return 0
+    now = time.time()
     cur = _parse_quota_dict(row.get("quota_cache"))
-    until = int(time.time()) + max(1, int(minutes)) * 60
+    eff_mode = (mode or "quota").strip().lower()
+    if eff_mode == "quota" and reason:
+        try:
+            from app.muse_engine.quota_http import is_weekly_video_quota_text
+
+            if is_weekly_video_quota_text(reason):
+                eff_mode = "weekly"
+        except Exception:
+            pass
+
+    if minutes is not None:
+        until = int(now) + max(1, int(minutes)) * 60
+    elif eff_mode == "region":
+        until = int(now) + VIDEO_REGION_COOLDOWN_SEC
+    elif eff_mode == "weekly":
+        streak = int(cur.get("video_quota_streak") or 0) + 1
+        cur["video_quota_streak"] = streak
+        reset_ts = _weekly_reset_ts(cur, now=now)
+        if reset_ts > now:
+            until = int(
+                max(
+                    now + VIDEO_QUOTA_MIN_COOLDOWN,
+                    min(reset_ts + VIDEO_QUOTA_BUFFER_SEC, now + VIDEO_WEEKLY_COOLDOWN_MAX_SEC),
+                )
+            )
+        else:
+            until = int(now) + VIDEO_WEEKLY_COOLDOWN_SEC
+    else:
+        streak = int(cur.get("video_quota_streak") or 0) + 1
+        cur["video_quota_streak"] = streak
+        vts = _prune_video_ts(cur, now=now)
+        cur["video_timestamps"] = vts
+        esc = (3600, 7200, 14400, 21600)[min(streak - 1, 3)]
+        if vts:
+            rolling_wake = min(vts) + VIDEO_WINDOW_SEC + VIDEO_QUOTA_BUFFER_SEC
+            target = max(rolling_wake, now + VIDEO_QUOTA_MIN_COOLDOWN)
+            if streak > 1:
+                target = max(target, now + esc)
+            until = int(min(target, now + VIDEO_QUOTA_MAX_COOLDOWN))
+        else:
+            until = int(now) + esc
+
     cur["video_cooldown_until"] = until
+    cur["video_cooldown_mode"] = eff_mode
     if reason:
         cur["video_cooldown_reason"] = str(reason)[:200]
     update(aid, quota=cur, last_error=str(reason or "视频额度冷却中")[:300])
@@ -984,30 +1164,120 @@ def clear_video_cooldown(aid: str) -> None:
     if not row:
         return
     cur = _parse_quota_dict(row.get("quota_cache"))
-    if "video_cooldown_until" in cur or "video_cooldown_reason" in cur:
-        cur.pop("video_cooldown_until", None)
-        cur.pop("video_cooldown_reason", None)
-        update(aid, quota=cur)
+    removed = False
+    for k in ("video_cooldown_until", "video_cooldown_reason", "video_cooldown_mode", "video_quota_streak"):
+        if k in cur:
+            cur.pop(k, None)
+            removed = True
+    if removed:
+        update(aid, quota=cur, last_error="")
 
 
-def earliest_video_cooldown() -> int | None:
-    """Return the earliest future video_cooldown_until timestamp across enabled accounts."""
+def clear_all_cooldowns(aid: str) -> None:
+    """Clear both general 403/408 cooldown and video-only rolling cooldown."""
+    if not aid:
+        return
+    reset_408(aid)
+    clear_video_cooldown(aid)
+
+
+def merge_quota_refresh(
+    aid: str,
+    new_quota: dict[str, Any],
+    *,
+    cookies: dict[str, str] | None = None,
+    cookies_exp: dict | None = None,
+) -> dict[str, Any]:
+    """Save refreshed HTTP quota while preserving video cooldown unless weekly quota actually reset."""
     now = time.time()
+    row = get(aid)
+    old_q = _parse_quota_dict(row.get("quota_cache") if row else None)
+    merged = dict(new_quota or {})
+
+    vts = _prune_video_ts(old_q, now=now)
+    if vts:
+        merged["video_timestamps"] = vts
+
+    old_reset = str(old_q.get("resets_at") or old_q.get("weekly_reset") or "").strip()
+    new_reset = str(merged.get("resets_at") or merged.get("weekly_reset") or "").strip()
+    old_pct = old_q.get("weekly_used_pct")
+    if old_pct is None:
+        old_pct = old_q.get("weekly_pct")
+    new_pct = merged.get("weekly_used_pct")
+    if new_pct is None:
+        new_pct = merged.get("weekly_pct")
+
+    quota_reset = False
+    try:
+        if new_pct is not None and float(new_pct) == 0.0:
+            quota_reset = True
+        elif old_reset and new_reset and old_reset != new_reset:
+            quota_reset = True
+        elif old_pct is not None and new_pct is not None and float(new_pct) + 10.0 < float(old_pct):
+            quota_reset = True
+    except (TypeError, ValueError):
+        pass
+
+    if not quota_reset and is_video_cooling(old_q, now=now):
+        for k in ("video_cooldown_until", "video_cooldown_reason", "video_cooldown_mode", "video_quota_streak"):
+            if k in old_q:
+                merged[k] = old_q[k]
+
+    update(
+        aid,
+        ok=True,
+        checked=True,
+        quota=merged,
+        cookies=cookies,
+        cookies_exp=cookies_exp,
+        last_error="" if quota_reset else None,
+    )
+    return merged
+
+
+def earliest_video_cooldown(
+    exclude_ids: set[str] | None = None,
+    *,
+    only_if_all_cooling: bool = False,
+) -> int | None:
+    """Return earliest future video_cooldown_until across eligible accounts.
+
+    When ``only_if_all_cooling=True``, returns ``None`` if at least one eligible account
+    is NOT currently in video cooldown (preventing false 429s when other failures occurred).
+    """
+    now = time.time()
+    blocked = set(exclude_ids or ())
     best: int | None = None
+    saw_ready = False
     for r in list_raw():
+        if r.get("id") in blocked:
+            continue
         if not r.get("enabled", 1) or r.get("assigned") == 0:
             continue
         if is_quota_exhausted(r.get("quota_cache")):
             continue
+        cd = r.get("cooldown_until")
+        if cd and int(cd) > now:
+            continue
+        cookies, _ = get_cookies(r["id"])
+        if not cookies:
+            continue
         q = _parse_quota_dict(r.get("quota_cache"))
         until = q.get("video_cooldown_until")
+        cooling_here = False
         if until:
             try:
                 ts = int(float(until))
-                if ts > now and (best is None or ts < best):
-                    best = ts
+                if ts > now:
+                    cooling_here = True
+                    if best is None or ts < best:
+                        best = ts
             except (TypeError, ValueError):
-                continue
+                pass
+        if not cooling_here:
+            saw_ready = True
+    if only_if_all_cooling and saw_ready:
+        return None
     return best
 
 
@@ -1021,7 +1291,7 @@ def pick_account(
     daily_quota: int = 0,
     channel: str = "",
 ) -> dict[str, Any] | None:
-    """Affinity sticky ~15 uses then LRU among enabled+cookie accounts.
+    """Affinity sticky ~15 uses then LRU among enabled+cookie accounts; fair round-robin for video.
 
     会跳过：冷却中 / 当日额度用尽 / 距上次使用不足最小间隔（含抖动）。
     """
@@ -1080,17 +1350,21 @@ def pick_account(
         if not available:
             return None
         live = available
-        if preferred_id and not force_rotate:
+        # Video requests rotate fairly across the pool instead of hammering one sticky account
+        if preferred_id and not force_rotate and channel != "video":
             for a in live:
                 if a["id"] == preferred_id and a.get("ok") is not False:
                     uses = int(a.get("use_count") or 0)
                     if uses % 15 != 0 or uses == 0:
                         update(a["id"], bump_use=True, touch_used=True)
                         return get_public(a["id"], include_secrets=True)
-        # prefer ok is not False, then least recently used
+        # prefer ok is not False, then least recently used (and fewest 24h videos for video channel)
         def sort_key(a: dict[str, Any]):
             bad = 1 if a.get("ok") is False or a.get("ok") == 0 else 0
             last = a.get("last_used_at") or ""
+            if channel == "video":
+                v_cnt = len(_prune_video_ts(a.get("quota_cache"), now=now))
+                return (bad, v_cnt, last, int(a.get("use_count") or 0))
             return (bad, last, int(a.get("use_count") or 0))
 
         live_sorted = sorted(live, key=sort_key)

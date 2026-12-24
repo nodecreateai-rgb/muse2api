@@ -23,7 +23,7 @@ const TITLE = {
 const STATUS = { ok: '可用', pending_vm: '已注册待分配', cooling: '冷却中', no_quota: '额度用尽', invalid: '异常', disabled: '已停用', unknown: '未检测' };
 const HTTP_LABEL = {
   400: '请求无效', 401: '未授权', 403: '拒绝访问', 404: '未找到',
-  408: '上游超时', 429: '请求过频', 500: '上游错误', 502: '网关错误',
+  408: '上游超时', 429: '额度/限流', 500: '上游错误', 502: '网关错误',
   503: '服务繁忙', 504: '网关超时',
 };
 function httpLabel(code, ok) {
@@ -248,7 +248,19 @@ function expiryBadge(a) {
 }
 function quotaBadge(a) {
   const q = a && a.quota;
-  if (!q || !q.found) return '<span class="chip c-disabled" title="点操作「额度」查询">未查</span>';
+  const vUntil = (a && a.video_cooldown_until) || (q && q.video_cooldown_until) || 0;
+  const vCooling = !!(a && a.video_cooling) || (vUntil && Number(vUntil) > Date.now() / 1000);
+  const vReason = (a && a.video_cooldown_reason) || (q && q.video_cooldown_reason) || '视频额度冷却中';
+  const vCnt = Number((a && a.video_count_24h) || 0);
+  let vChip = '';
+  if (vCooling && vUntil) {
+    const dt = new Date(Number(vUntil) * 1000);
+    const hhmm = String(dt.getHours()).padStart(2, '0') + ':' + String(dt.getMinutes()).padStart(2, '0');
+    vChip = ` <span class="chip c-cooling" title="${esc(vReason)}">⏳ 视频冷却至 ${hhmm}</span>`;
+  }
+  if (!q || !q.found) {
+    return '<span class="chip c-disabled" title="点操作「额度」查询">未查</span>' + vChip;
+  }
   const pct = q.weekly_used_pct != null ? q.weekly_used_pct : (q.weekly_pct != null ? q.weekly_pct : null);
   const extraPct = q.extra_used_pct != null ? q.extra_used_pct : (q.extra_pct != null ? q.extra_pct : null);
   const hasBonus = (extraPct != null && extraPct < 100) || (q.topup_balance != null && Number(q.topup_balance) > 0);
@@ -257,8 +269,8 @@ function quotaBadge(a) {
   const plan = String(q.plan || '').replace(/\s*plan\s*$/i, '') || '—';
   const extraTxt = q.extra_left || q.extra_remaining || (extraPct != null ? `额外 ${extraPct}%` : '');
   const main = pct != null ? `${plan} · 已用 ${pct}%` : plan;
-  const tipParts = [q.plan || '', pct != null ? `周用量 ${pct}%` : '', q.weekly_reset || '', extraTxt ? `额外额度: ${extraTxt}` : ''].filter(Boolean);
-  return `<span class="chip ${cls}" title="${esc(tipParts.join(' · '))}">${esc(main)}</span>`;
+  const tipParts = [q.plan || '', pct != null ? `周用量 ${pct}%` : '', q.weekly_reset || '', extraTxt ? `额外额度: ${extraTxt}` : '', vCnt > 0 ? `24h视频 ${vCnt} 条` : ''].filter(Boolean);
+  return `<span class="chip ${cls}" title="${esc(tipParts.join(' · '))}">${esc(main)}</span>${vChip}`;
 }
 function normSub(a) {
   if (!a) return a;
@@ -1610,8 +1622,10 @@ async function pageAccounts() {
           <button class="ab" data-a="check" data-id="${a.id}" title="检测 Cookie（401 时自动重登）">检测</button>
           <button class="ab" data-a="relogin" data-id="${a.id}" title="强制重登（密码或邮箱 OTP）">重登</button>
           <button class="ab" data-a="quota" data-id="${a.id}" title="查询额度">额度</button>
+          ${a.video_cooling ? `<button class="ab" data-a="clear_vcool" data-id="${a.id}" title="立即解除视频冷却">解冷却</button>` : ''}
+          <button class="ab" data-a="reset_vm" data-id="${a.id}" title="重置 Muse 工作区 VM（清空残留待生成队列记忆，保留账号）">重置VM</button>
           <button class="ab" data-a="edit" data-id="${a.id}">编辑</button>
-          <button class="ab" data-a="reset" data-id="${a.id}" title="重新检测 / 恢复">恢复</button>
+          <button class="ab" data-a="reset" data-id="${a.id}" title="解除冷却并重新检测">恢复</button>
           <button class="ab danger" data-a="del" data-id="${a.id}">删除</button>
         </div></td></tr>`;
     }).join('') || '<tr><td colspan="11" style="padding:40px;color:var(--muted)">暂无账号，点击右上角「导入账号」</td></tr>';
@@ -1646,8 +1660,15 @@ async function pageAccounts() {
           : ((r.checkpoint_required ? `重登已刷新（${via}），但触发安全检查点: ` : '重登失败: ') + (r.error || r.message || '未知错误')), !r.ok);
       }
       else if (act === 'quota') { toast('查询额度…'); const r = await api(`/api/accounts/${id}/quota`, { method: 'POST' }); toast(r.found ? (`额度：${r.plan || '?'}，周用量已用 ${r.weekly_used_pct ?? '?'}%`) : ('未读到额度' + (r.error || r.message ? ': ' + (r.error || r.message) : '')), !r.found); }
+      else if (act === 'clear_vcool') { await api(`/api/accounts/${id}/clear-video-cooldown`, { method: 'POST' }); toast('已解除视频冷却'); }
+      else if (act === 'reset_vm') {
+        if (!await ask('重置账号 ' + (a.label || a.name) + ' 的 Muse 工作区 VM？（会清空旧会话与残留待生成队列记忆，账号和额度保留）')) return;
+        toast('正在重置工作区 VM，约需 10-30 秒…');
+        const r = await api(`/api/accounts/${id}/reset-vm`, { method: 'POST' });
+        toast(r.ok ? (r.message || '工作区 VM 已重置') : ('重置 VM 失败: ' + (r.error || r.message || '未知错误')), !r.ok);
+      }
       else if (act === 'toggle') await api('/api/accounts/' + id, { method: 'PATCH', body: { enabled: !a.enabled } });
-      else if (act === 'reset') await api('/api/accounts/batch', { method: 'POST', body: { ids: [id], action: 'reset' } });
+      else if (act === 'reset') { await api('/api/accounts/batch', { method: 'POST', body: { ids: [id], action: 'reset' } }); toast('已解除冷却并重新检测'); }
       else if (act === 'del') { if (!await ask('删除账号 ' + (a.label || a.name) + ' ？')) return; await api('/api/accounts/batch', { method: 'POST', body: { ids: [id], action: 'delete' } }); AS.sel.delete(id); }
       else if (act === 'edit') return editDlg(a);
       load();
